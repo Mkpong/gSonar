@@ -1,0 +1,27 @@
+# r50-infer (high-density anchor), uninstrumented (baseline). The Ingero
+# condition also uses this pod as-is.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: so-victim
+  labels: { exp: sysovh }
+spec:
+  nodeName: YOUR_GPU_NODE
+  restartPolicy: Never
+  containers:
+  - name: t
+    image: pytorch/pytorch:2.13.0-cuda13.0-cudnn9-runtime
+    command: ["bash","-c","exec python /src/infer_real.py $ARGS_STR"]
+    env:
+    - { name: ARGS_STR, value: "--model resnet50 --batch 8 --size 224 --workers 2 --download --target-util 1.0" }
+    resources: { limits: { nvidia.com/gpu: 1 } }
+    volumeMounts:
+    - { name: src,  mountPath: /src }
+    - { name: data, mountPath: /data }
+    - { name: ck,   mountPath: /ckpt }
+    - { name: shm,  mountPath: /dev/shm }
+  volumes:
+  - { name: src,  configMap: { name: sysovh-src } }
+  - { name: data, hostPath: { path: /tmp/data-cache, type: DirectoryOrCreate } }
+  - { name: ck,   emptyDir: {} }
+  - { name: shm,  emptyDir: { medium: Memory, sizeLimit: 2Gi } }

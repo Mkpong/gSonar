@@ -1,0 +1,27 @@
+# Runner pod for launching the gSonar loader.
+# The bpftime loader must see the **same libcuda path** as the workload, so it runs via chroot /host.
+# (Attaching to /host/usr/lib/... from inside the pod makes the path differ from
+#  the /usr/lib/... the workload sees, and the agent fails to apply its hooks —
+#  a pitfall confirmed by measurement)
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gsonar-runner
+  labels: { app: gsonar }
+spec:
+  nodeName: YOUR_GPU_NODE    # replace with a nodeSelector if needed
+  hostPID: true                       # resolve workload PIDs (/proc/<pid>/cgroup)
+  hostIPC: true                       # shm sharing with the workload
+  restartPolicy: Never
+  containers:
+    - name: runner
+      image: ubuntu:24.04
+      command: ["sleep", "infinity"]
+      securityContext:
+        privileged: true              # chroot + process patching
+      volumeMounts:
+        - { name: host, mountPath: /host }
+        - { name: shm,  mountPath: /dev/shm }
+  volumes:
+    - { name: host, hostPath: { path: / } }
+    - { name: shm,  hostPath: { path: /dev/shm } }

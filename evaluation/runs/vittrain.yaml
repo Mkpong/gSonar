@@ -1,0 +1,27 @@
+# vittrain — standard workload (pure manifest: instrumentation is injected by the namespace-label webhook)
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vittrain
+  namespace: gsonar-test
+spec:
+  nodeName: YOUR_GPU_NODE   # co-location tests must share one node — edit this line to use another node
+  restartPolicy: Never
+  containers:
+  - name: t
+    image: pytorch/pytorch:2.13.0-cuda13.0-cudnn9-runtime
+    command: ["bash","-c","exec python /src/train_real.py $ARGS_STR"]
+    env:
+    - { name: ARGS_STR, value: "--model vit_b_16 --batch 32 --size 224 --workers 4 --download --ckpt /ckpt/o.pt --save-every 100000" }
+    - { name: HF_HOME,  value: /hf }
+    resources: { limits: { nvidia.com/gpu: 1 } }
+    volumeMounts:
+    - { name: src,  mountPath: /src }
+    - { name: data, mountPath: /data }
+    - { name: hf,   mountPath: /hf }
+    - { name: ck,   mountPath: /ckpt }
+  volumes:
+  - { name: src,  configMap: { name: workloads } }
+  - { name: data, hostPath: { path: /tmp/data-cache, type: DirectoryOrCreate } }
+  - { name: hf,   hostPath: { path: /tmp/hf-cache, type: DirectoryOrCreate } }
+  - { name: ck,   emptyDir: {} }

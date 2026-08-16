@@ -1,0 +1,25 @@
+# The minimal patch a workload pod needs to be instrumented by gSonar.
+# All 4 of the following are required (if even one is missing, instrumentation silently drops to 0):
+#
+#   1. hostPID: true          lets BPF see host PIDs → prerequisite for pod attribution
+#                             (without it, everything is recorded as container PID 1, colliding across pods)
+#   2. hostIPC: true + /dev/shm mount    shm sharing between the loader and bpftime
+#   3. LD_PRELOAD=libbpftime-agent.so    hook injection
+#   4. libs included in LD_LIBRARY_PATH  lets the agent find libelf
+#
+# Caution: if the agent's glibc is newer than the workload image's, loading fails.
+#          (agent built on 24.04 → 22.04 image = failure, confirmed by measurement)
+spec:
+  hostPID: true
+  hostIPC: true
+  containers:
+    - name: <workload container name>
+      env:
+        - { name: LD_PRELOAD,      value: "/opt/gsonar/rt/libbpftime-agent.so" }
+        - { name: LD_LIBRARY_PATH, value: "/opt/gsonar/libs:/usr/lib/x86_64-linux-gnu" }
+      volumeMounts:
+        - { name: gsonar, mountPath: /opt/gsonar }   # rw needed for bpftime log writes
+        - { name: shm,          mountPath: /dev/shm }
+  volumes:
+    - { name: gsonar, hostPath: { path: /opt/gsonar } }
+    - { name: shm,          hostPath: { path: /dev/shm } }

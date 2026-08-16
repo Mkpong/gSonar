@@ -1,0 +1,126 @@
+# gsonar mutating admission webhook
+#
+# What this manifest does: GPU workloads automatically get the instrumentation
+# settings (hostPID/hostIPC/LD_PRELOAD/mounts) **without developers touching
+# their pod manifests at all**.
+#
+# Turning it on takes a single namespace label:
+#     kubectl label ns <name> gsonar.io/instrument=enabled
+# From then on, every GPU pod in that namespace is instrumented automatically.
+# To exclude an individual pod:  annotations: { gsonar.io/instrument: "false" }
+#
+# Deployment: deploy.sh creates the TLS certificate, fills in CA_BUNDLE, and applies this.
+#             Applying this file directly leaves caBundle empty and the webhook will not work.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gsonar-system
+  labels:
+    # Never instrument itself — prevents a bootstrap deadlock.
+    gsonar.io/instrument: disabled
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gsonar-webhook
+  namespace: gsonar-system
+spec:
+  selector: { app: gsonar-webhook }
+  ports:
+    - port: 443
+      targetPort: 8443
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gsonar-webhook
+  namespace: gsonar-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: gsonar-webhook }
+  template:
+    metadata:
+      labels: { app: gsonar-webhook }
+    spec:
+      # The webhook binary is staged at the node's gSonar install path (make stage).
+      # In real production, baking it into an image is preferable, but to run
+      # without a registry we use the same hostPath approach as the rest of the
+      # gSonar components.
+      nodeSelector: { gpu_nvidia: "true" }
+      containers:
+        - name: webhook
+          image: ubuntu:24.04
+          command:
+            - /opt/gsonar/gsonar-webhook
+            - -tls-cert=/tls/tls.crt
+            - -tls-key=/tls/tls.key
+            - -prefix=/opt/gsonar
+            - -require-gpu=true       # only pods that request a GPU (otherwise pure loss)
+          ports:
+            - containerPort: 8443
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8443, scheme: HTTPS }
+            initialDelaySeconds: 2
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits:   { cpu: 200m, memory: 128Mi }
+          volumeMounts:
+            - { name: tls, mountPath: /tls, readOnly: true }
+            - { name: bin,  mountPath: /opt/gsonar, readOnly: true }
+      volumes:
+        - { name: tls, secret: { secretName: gsonar-webhook-tls } }
+        - { name: bin,  hostPath: { path: /opt/gsonar } }
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: gsonar
+webhooks:
+  - name: instrument.gsonar.io
+    clientConfig:
+      service:
+        name: gsonar-webhook
+        namespace: gsonar-system
+        path: /mutate
+      caBundle: CA_BUNDLE
+    rules:
+      - operations: ["CREATE"]
+        apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["pods"]
+    # Applies only to namespaces that opted in. kube-system and the webhook's
+    # own namespace have no label, so they are excluded automatically.
+    namespaceSelector:
+      matchLabels:
+        gsonar.io/instrument: enabled
+    # An observability tool must never block deployment. If the webhook is dead,
+    # pods simply come up uninstrumented — this is the only reason Ignore is used.
+    failurePolicy: Ignore
+    timeoutSeconds: 5
+    sideEffects: None
+    reinvocationPolicy: Never
+    admissionReviewVersions: ["v1"]
+  # MPS pipe injection — only for namespaces labeled gsonar.io/mps=enabled.
+  # Chained with the instrument webhook in name order (i < m), so the two patches overlap safely.
+  - name: mps.gsonar.io
+    clientConfig:
+      service:
+        name: gsonar-webhook
+        namespace: gsonar-system
+        path: /mutate-mps
+      caBundle: CA_BUNDLE
+    rules:
+      - operations: ["CREATE"]
+        apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["pods"]
+    namespaceSelector:
+      matchLabels:
+        gsonar.io/mps: enabled
+    failurePolicy: Ignore
+    timeoutSeconds: 5
+    sideEffects: None
+    reinvocationPolicy: Never
+    admissionReviewVersions: ["v1"]

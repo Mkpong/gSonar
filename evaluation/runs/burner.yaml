@@ -1,0 +1,22 @@
+# burner — synthetic fixed-work workload (ground-truth reference).
+# The nvcc compile step must strip LD_PRELOAD (nvcc SIGSEGVs with instrumentation injected — observed).
+# The run step (exec /tmp/burner) keeps the injection intact, so instrumentation is unaffected.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: burner
+  namespace: gsonar-test
+spec:
+  nodeName: YOUR_GPU_NODE   # co-location tests must share one node — edit this line to use another node
+  restartPolicy: Never
+  containers:
+  - name: b
+    image: nvidia/cuda:12.8.1-devel-ubuntu24.04
+    command: ["bash","-c","env -u LD_PRELOAD nvcc -O2 -arch=native -o /tmp/burner /src/burner.cu && exec /tmp/burner $ARGS_STR"]
+    env:
+    - { name: ARGS_STR, value: "--kernel-ms 5 --launches 5 --iters 0" }
+    resources: { limits: { nvidia.com/gpu: 1 } }
+    volumeMounts:
+    - { name: src, mountPath: /src }
+  volumes:
+  - { name: src, configMap: { name: burner-src } }

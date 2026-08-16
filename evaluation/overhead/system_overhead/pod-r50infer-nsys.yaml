@@ -1,0 +1,31 @@
+# r50-infer + Nsight Systems instrumentation. See the comments in
+# pod-vittrain-nsys.yaml for caveats.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: so-victim
+  labels: { exp: sysovh }
+spec:
+  nodeName: YOUR_GPU_NODE
+  restartPolicy: Never
+  containers:
+  - name: t
+    image: pytorch/pytorch:2.13.0-cuda13.0-cudnn9-runtime
+    command: ["bash","-c","export TMPDIR=/out; exec /nsys/2026.1.3/bin/nsys profile --trace=cuda --sample=none --cpuctxsw=none --session-new=so-$(date +%s) -o /out/prof python /src/infer_real.py $ARGS_STR"]
+    env:
+    - { name: ARGS_STR, value: "--model resnet50 --batch 8 --size 224 --workers 2 --download --target-util 1.0" }
+    resources: { limits: { nvidia.com/gpu: 1 } }
+    volumeMounts:
+    - { name: src,  mountPath: /src }
+    - { name: data, mountPath: /data }
+    - { name: ck,   mountPath: /ckpt }
+    - { name: shm,  mountPath: /dev/shm }
+    - { name: nsys, mountPath: /nsys }
+    - { name: out,  mountPath: /out }
+  volumes:
+  - { name: src,  configMap: { name: sysovh-src } }
+  - { name: data, hostPath: { path: /tmp/data-cache, type: DirectoryOrCreate } }
+  - { name: ck,   emptyDir: {} }
+  - { name: shm,  emptyDir: { medium: Memory, sizeLimit: 2Gi } }
+  - { name: nsys, hostPath: { path: /tmp/nsys-bin } }
+  - { name: out,  emptyDir: {} }

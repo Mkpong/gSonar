@@ -1,0 +1,32 @@
+# Uninstrumented (baseline) pod template. The Ingero condition also uses this
+# pod as-is (external attach).
+# __SCRIPT__/__ARGS__/__PIP__ are substituted by run-one.sh per workload.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: io-victim
+  labels: { exp: instovh }
+spec:
+  nodeName: YOUR_GPU_NODE
+  restartPolicy: Never
+  containers:
+  - name: t
+    image: pytorch/pytorch:2.13.0-cuda13.0-cudnn9-runtime
+    command: ["bash","-c","[ -n \"$WPIP\" ] && pip install -q --break-system-packages $WPIP >/dev/null 2>&1; exec python /src/__SCRIPT__ $ARGS_STR"]
+    env:
+    - { name: ARGS_STR, value: "__ARGS__" }
+    - { name: WPIP,     value: "__PIP__" }
+    - { name: HF_HOME,  value: /hf }
+    resources: { limits: { nvidia.com/gpu: 1 } }
+    volumeMounts:
+    - { name: src,  mountPath: /src }
+    - { name: data, mountPath: /data }
+    - { name: hf,   mountPath: /hf }
+    - { name: ck,   mountPath: /ckpt }
+    - { name: shm,  mountPath: /dev/shm }
+  volumes:
+  - { name: src,  configMap: { name: instovh-src } }
+  - { name: data, hostPath: { path: /tmp/data-cache, type: DirectoryOrCreate } }
+  - { name: hf,   hostPath: { path: /tmp/hf-cache, type: DirectoryOrCreate } }
+  - { name: ck,   emptyDir: {} }
+  - { name: shm,  emptyDir: { medium: Memory, sizeLimit: 2Gi } }

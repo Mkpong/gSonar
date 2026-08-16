@@ -1,0 +1,36 @@
+# Nsight Systems instrumented pod template — nsys 2026.1.3 (/tmp/nsys-bin)
+# wraps the workload. The apt build of nsys (2022.4) captures nothing on
+# CUDA 13 — do not use. The session name is made unique from the start time.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: io-victim
+  labels: { exp: instovh }
+spec:
+  nodeName: YOUR_GPU_NODE
+  restartPolicy: Never
+  containers:
+  - name: t
+    image: pytorch/pytorch:2.13.0-cuda13.0-cudnn9-runtime
+    command: ["bash","-c","[ -n \"$WPIP\" ] && pip install -q --break-system-packages $WPIP >/dev/null 2>&1; export TMPDIR=/out; exec /nsys/2026.1.3/bin/nsys profile --trace=cuda --sample=none --cpuctxsw=none --session-new=io-$(date +%s) -o /out/prof python /src/__SCRIPT__ $ARGS_STR"]
+    env:
+    - { name: ARGS_STR, value: "__ARGS__" }
+    - { name: WPIP,     value: "__PIP__" }
+    - { name: HF_HOME,  value: /hf }
+    resources: { limits: { nvidia.com/gpu: 1 } }
+    volumeMounts:
+    - { name: src,  mountPath: /src }
+    - { name: data, mountPath: /data }
+    - { name: hf,   mountPath: /hf }
+    - { name: ck,   mountPath: /ckpt }
+    - { name: shm,  mountPath: /dev/shm }
+    - { name: nsys, mountPath: /nsys }
+    - { name: out,  mountPath: /out }
+  volumes:
+  - { name: src,  configMap: { name: instovh-src } }
+  - { name: data, hostPath: { path: /tmp/data-cache, type: DirectoryOrCreate } }
+  - { name: hf,   hostPath: { path: /tmp/hf-cache, type: DirectoryOrCreate } }
+  - { name: ck,   emptyDir: {} }
+  - { name: shm,  emptyDir: { medium: Memory, sizeLimit: 2Gi } }
+  - { name: nsys, hostPath: { path: /tmp/nsys-bin } }
+  - { name: out,  emptyDir: {} }

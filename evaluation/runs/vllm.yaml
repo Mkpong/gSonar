@@ -1,0 +1,27 @@
+# vLLM-0.5B — server (vllm-openai) + client (llm_client_real.py) in one pod.
+# Pure manifest: instrumentation is injected into the server container by the namespace-label webhook.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vllm
+  namespace: gsonar-test
+spec:
+  nodeName: YOUR_GPU_NODE   # co-location tests must share one node — edit this line to use another node
+  restartPolicy: Never
+  containers:
+  - name: server
+    image: vllm/vllm-openai:v0.26.0-cu129-ubuntu2404
+    args: ["--model","Qwen/Qwen2.5-0.5B-Instruct","--gpu-memory-utilization","0.4","--max-model-len","2048"]
+    env:
+    - { name: HF_HOME, value: /hf }
+    resources: { limits: { nvidia.com/gpu: 1 } }
+    volumeMounts:
+    - { name: hf, mountPath: /hf }
+  - name: client
+    image: python:3.12-slim
+    command: ["python","/src/llm_client_real.py","--model","Qwen/Qwen2.5-0.5B-Instruct","--target-util","1.0","--burst","8","--ready-timeout","1500"]
+    volumeMounts:
+    - { name: src, mountPath: /src }
+  volumes:
+  - { name: src, configMap: { name: workloads } }
+  - { name: hf,  hostPath: { path: /tmp/hf-cache, type: DirectoryOrCreate } }

@@ -1,0 +1,35 @@
+# vit-train + Nsight Systems instrumentation. nsys wraps the workload inside
+# the pod.
+# Required: nsight-systems 2026.1.3 at /tmp/nsys-bin on the node (the apt
+# 2022.4 build captures nothing on CUDA 13 — do not use).
+# --session-new must be unique per run (a duplicate fails with "Session name
+# already in use") — here it is generated from the pod start time.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: so-victim
+  labels: { exp: sysovh }
+spec:
+  nodeName: YOUR_GPU_NODE
+  restartPolicy: Never
+  containers:
+  - name: t
+    image: pytorch/pytorch:2.13.0-cuda13.0-cudnn9-runtime
+    command: ["bash","-c","export TMPDIR=/out; exec /nsys/2026.1.3/bin/nsys profile --trace=cuda --sample=none --cpuctxsw=none --session-new=so-$(date +%s) -o /out/prof python /src/train_real.py $ARGS_STR"]
+    env:
+    - { name: ARGS_STR, value: "--model vit_b_16 --batch 32 --size 224 --workers 4 --download --ckpt /ckpt/o.pt --save-every 100000" }
+    resources: { limits: { nvidia.com/gpu: 1 } }
+    volumeMounts:
+    - { name: src,  mountPath: /src }
+    - { name: data, mountPath: /data }
+    - { name: ck,   mountPath: /ckpt }
+    - { name: shm,  mountPath: /dev/shm }
+    - { name: nsys, mountPath: /nsys }
+    - { name: out,  mountPath: /out }
+  volumes:
+  - { name: src,  configMap: { name: sysovh-src } }
+  - { name: data, hostPath: { path: /tmp/data-cache, type: DirectoryOrCreate } }
+  - { name: ck,   emptyDir: {} }
+  - { name: shm,  emptyDir: { medium: Memory, sizeLimit: 2Gi } }
+  - { name: nsys, hostPath: { path: /tmp/nsys-bin } }
+  - { name: out,  emptyDir: {} }

@@ -1,0 +1,82 @@
+# gsonar agent DaemonSet — one always-on collector+agent per GPU node.
+#
+# The binaries run from hostPath (/opt/gsonar) for the same reason as the
+# webhook (no registry). When a node is added, staging via deploy-stack.sh
+# places them automatically.
+#
+# Coexistence with experiments: when an uninstrumented condition is needed
+# (e.g. overhead baseline measurement), take it down with
+#   kubectl -n gsonar-system delete ds gsonar-agent
+# and re-apply this file when done. It cannot run concurrently with the
+# manually started experiment scripts (host /var/run lock + single bpftime shm
+# session).
+#
+# ⚠️ Restarting the agent creates a fresh bpftime shm session, so telemetry
+# from instrumented pods that were already up is cut off (the pods keep
+# running — only observation stops — and the baseline, held in agent memory,
+# is lost with it). After a restart, workload pods must also be restarted, and
+# the baseline is harvested again from scratch (the always-on version of the
+# "start gSonar first" principle).
+#
+# Output (node-local /var/lib/gsonar/):
+#   all.csv   full CSV (time-ordered merge, for analysis)
+#   pods/     per-pod <UID>.csv + node.csv (for operations)
+# API: nodeIP:8787 (hostNetwork) — GET /status, POST /probe/rotate (manual use only)
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: gsonar-agent
+  namespace: gsonar-system
+spec:
+  selector:
+    matchLabels: { app: gsonar-agent }
+  template:
+    metadata:
+      labels: { app: gsonar-agent }
+    spec:
+      nodeSelector: { gpu_nvidia: "true" }
+      hostPID: true
+      hostIPC: true
+      hostNetwork: true
+      restartPolicy: Always
+      containers:
+        - name: agent
+          image: ubuntu:24.04
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              export BPFTIME_LOG_OUTPUT=/tmp/bpftime-rt.log
+              export LD_LIBRARY_PATH=/opt/gsonar/libs
+              mkdir -p /var/lib/gsonar/pods
+              # LD_PRELOAD is injected only into the collector child, not the agent
+              # (put it on the agent and Go's epoll gets intercepted, silently killing -api — measured)
+              exec /opt/gsonar/gsonar-agent \
+                -collector /opt/gsonar/gsonar \
+                -collector-preload /opt/gsonar/rt/libbpftime-syscall-server.so \
+                -events - \
+                -interval-ms 100 \
+                -lib /usr/lib/x86_64-linux-gnu/libcuda.so.1 \
+                -out /var/lib/gsonar/all.csv \
+                -out-dir /var/lib/gsonar/pods \
+                -api :8787 \
+                -print-status
+          securityContext: { privileged: true }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits:   { cpu: "2",  memory: 512Mi }
+          volumeMounts:
+            - { name: bin,      mountPath: /opt/gsonar }
+            - { name: out,     mountPath: /var/lib/gsonar }
+            - { name: shm,     mountPath: /dev/shm }
+            - { name: cgroup,  mountPath: /sys/fs/cgroup }
+            - { name: kubelet, mountPath: /var/lib/kubelet, readOnly: true }
+            - { name: libs,    mountPath: /usr/lib/x86_64-linux-gnu, readOnly: true }
+            - { name: run,     mountPath: /var/run }
+      volumes:
+        - { name: bin,      hostPath: { path: /opt/gsonar } }
+        - { name: out,     hostPath: { path: /var/lib/gsonar, type: DirectoryOrCreate } }
+        - { name: shm,     hostPath: { path: /dev/shm } }
+        - { name: cgroup,  hostPath: { path: /sys/fs/cgroup } }
+        - { name: kubelet, hostPath: { path: /var/lib/kubelet } }
+        - { name: libs,    hostPath: { path: /usr/lib/x86_64-linux-gnu } }
+        - { name: run,     hostPath: { path: /var/run } }
