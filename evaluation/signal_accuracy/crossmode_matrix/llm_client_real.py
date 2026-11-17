@@ -43,14 +43,38 @@ def wait_ready(base, timeout):
 
 
 def one_request(base, model, prompt, max_tokens):
-    body = json.dumps({"model": model, "prompt": prompt,
-                       "max_tokens": max_tokens, "temperature": 0.0}).encode()
+    """Streams the completion and returns (request ms, TTFT ms, TPOT ms, tokens).
+
+    TPOT (time per output token after the first) is the per-decode-step latency an LLM
+    serving SLO is stated in; TTFT covers the prompt phase. Request latency mixes both
+    with the output length and the HTTP/tokenisation path."""
+    body = json.dumps({"model": model, "prompt": prompt, "max_tokens": max_tokens,
+                       "temperature": 0.0, "stream": True}).encode()
     req = urllib.request.Request(base + "/v1/completions", data=body,
                                  headers={"Content-Type": "application/json"})
     t0 = time.perf_counter()
+    t_first = t_last = None
+    n = 0
     with urllib.request.urlopen(req, timeout=120) as r:
-        r.read()
-    return (time.perf_counter() - t0) * 1000
+        for raw in r:
+            line = raw.decode().strip()
+            if not line.startswith("data:") or line == "data: [DONE]":
+                continue
+            try:
+                txt = json.loads(line[5:])["choices"][0].get("text", "")
+            except (ValueError, KeyError, IndexError):
+                continue
+            if txt == "":
+                continue
+            now = time.perf_counter()
+            if t_first is None:
+                t_first = now
+            t_last = now
+            n += 1
+    total = (time.perf_counter() - t0) * 1000
+    ttft = (t_first - t0) * 1000 if t_first else total
+    tpot = (t_last - t_first) * 1000 / (n - 1) if n > 1 else 0.0
+    return total, ttft, tpot, n
 
 
 def main():
@@ -67,6 +91,9 @@ def main():
     p.add_argument("--idle-gate", default="")
     p.add_argument("--burst", type=int, default=8,
                    help="requests to process back-to-back; keep idle chunk >= observation bucket x 2")
+    p.add_argument("--switch-at-s", type=float, default=0,
+                   help="change the request size at this time (stale-baseline test); 0 = off")
+    p.add_argument("--switch-tokens", type=int, default=0)
     a = p.parse_args()
 
     if not wait_ready(a.base, a.ready_timeout):
@@ -79,12 +106,17 @@ def main():
 
     print(f"# vllm client model={a.model} target_util={a.target_util} "
           f"burst={a.burst} max_tokens={a.max_tokens}", file=sys.stderr, flush=True)
-    print("iter,unix_ms,iter_ms", flush=True)
+    # iter_ms stays the 3rd column (request latency) so existing readers keep working
+    print("iter,unix_ms,iter_ms,ttft_ms,tpot_ms,ntok", flush=True)
 
     it, busy, n = 0, 0.0, 0
+    t_start, switched = time.time(), False
     while a.iters == 0 or it < a.iters:
-        ms = one_request(a.base, a.model, prompt, a.max_tokens)
-        print(f"{it},{int(time.time()*1000)},{ms:.2f}", flush=True)
+        if a.switch_at_s > 0 and a.switch_tokens > 0 and not switched and time.time() - t_start >= a.switch_at_s:
+            a.max_tokens, switched = a.switch_tokens, True
+            print(f"# switch max_tokens={a.max_tokens} unix_ms={int(time.time()*1000)}", flush=True)
+        ms, ttft, tpot, ntok = one_request(a.base, a.model, prompt, a.max_tokens)
+        print(f"{it},{int(time.time()*1000)},{ms:.2f},{ttft:.2f},{tpot:.3f},{ntok}", flush=True)
         it += 1
         busy += ms / 1000.0
         n += 1

@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="ko" data-theme="">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gSonar — GPU 간섭 관측</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='3' fill='%232a78d6'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%232a78d6' stroke-width='2' opacity='.6'/%3E%3Ccircle cx='16' cy='16' r='13' fill='none' stroke='%232a78d6' stroke-width='2' opacity='.3'/%3E%3C/svg%3E">
+<style>
+/* Palette: the validated reference instance. Categorical slots are assigned to
+   pods in fixed order (color follows the entity, never its current rank);
+   status tokens are reserved for good/normal/degraded and never reused as a
+   series hue; the sequential blue ramp carries magnitude in the two matrices. */
+:root{
+  color-scheme: light;
+  --surface-1:#fcfcfb; --plane:#f9f9f7;
+  --text-1:#0b0b0b; --text-2:#52514e; --muted:#898781;
+  --grid:#e1e0d9; --axis:#c3c2b7; --border:rgba(11,11,11,.10);
+  --wash:rgba(11,11,11,.04);
+  --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a; --s4:#eda100;
+  --s5:#e87ba4; --s6:#008300; --s7:#4a3aa7; --s8:#e34948;
+  --other:#898781;
+  --good:#0ca30c; --warning:#fab219; --serious:#ec835a; --critical:#d03b3b;
+  --seq-100:#cde2fb; --seq-250:#86b6ef; --seq-400:#3987e5; --seq-550:#1c5cab; --seq-700:#0d366b;
+  --seq-ink-flip:3; /* steps at or beyond this index take light ink */
+}
+@media (prefers-color-scheme: dark){
+  :root:where(:not([data-theme="light"])){
+    color-scheme: dark;
+    --surface-1:#1a1a19; --plane:#0d0d0d;
+    --text-1:#ffffff; --text-2:#c3c2b7; --muted:#898781;
+    --grid:#2c2c2a; --axis:#383835; --border:rgba(255,255,255,.10);
+    --wash:rgba(255,255,255,.05);
+    --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#c98500;
+    --s5:#d55181; --s6:#008300; --s7:#9085e9; --s8:#e66767;
+  }
+}
+:root[data-theme="dark"]{
+  color-scheme: dark;
+  --surface-1:#1a1a19; --plane:#0d0d0d;
+  --text-1:#ffffff; --text-2:#c3c2b7; --muted:#898781;
+  --grid:#2c2c2a; --axis:#383835; --border:rgba(255,255,255,.10);
+  --wash:rgba(255,255,255,.05);
+  --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#c98500;
+  --s5:#d55181; --s6:#008300; --s7:#9085e9; --s8:#e66767;
+}
+
+*{box-sizing:border-box}
+html,body{margin:0}
+body{
+  background:var(--plane); color:var(--text-1);
+  font:14px/1.55 "Pretendard","Apple SD Gothic Neo","Noto Sans KR",system-ui,-apple-system,"Segoe UI",sans-serif;
+  -webkit-font-smoothing:antialiased;
+  word-break:keep-all; /* Korean wraps on word boundaries, not mid-word */
+}
+h1,h2,h3{margin:0;font-weight:600}
+a{color:var(--s1)}
+
+/* ---- top bar ---- */
+.topbar{
+  display:flex;align-items:center;gap:14px;flex-wrap:wrap;
+  padding:11px 22px;background:var(--surface-1);
+  border-bottom:1px solid var(--border);position:sticky;top:0;z-index:20;
+}
+.brand{display:flex;align-items:baseline;gap:9px}
+.brand h1{font-size:16px;letter-spacing:-.01em}
+.brand .sub{color:var(--muted);font-size:12px}
+.topbar .spacer{flex:1}
+.pill{
+  display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;
+  border:1px solid var(--border);font-size:12px;color:var(--text-2);
+  background:var(--wash);white-space:nowrap;
+}
+.pill .dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:none}
+.pill.ok .dot{background:var(--good)} .pill.bad .dot{background:var(--critical)}
+.pill.warn .dot{background:var(--warning)}
+
+/* ---- filter row (one row, above everything it scopes) ---- */
+.filterbar{
+  display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+  padding:9px 22px;background:var(--surface-1);
+  border-bottom:1px solid var(--border);position:sticky;top:52px;z-index:19;
+}
+.filterbar label{font-size:12px;color:var(--muted);margin-right:-4px}
+.seg{display:inline-flex;border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.seg button{
+  border:0;background:transparent;color:var(--text-2);font:inherit;font-size:13px;
+  padding:5px 11px;cursor:pointer;min-height:28px;
+}
+.seg button+button{border-left:1px solid var(--border)}
+.seg button[aria-pressed="true"]{background:var(--s1);color:#fff}
+.btn{
+  border:1px solid var(--border);background:var(--surface-1);color:var(--text-1);
+  font:inherit;font-size:13px;padding:5px 11px;border-radius:8px;cursor:pointer;min-height:28px;
+}
+.btn:hover{background:var(--wash)}
+.btn[disabled]{opacity:.5;cursor:not-allowed}
+.btn.primary{background:var(--s1);border-color:var(--s1);color:#fff}
+.btn.danger{border-color:var(--critical);color:var(--critical)}
+select,input[type=number]{
+  font:inherit;font-size:13px;padding:4px 8px;border-radius:8px;
+  border:1px solid var(--border);background:var(--surface-1);color:var(--text-1);min-height:28px;
+}
+
+/* ---- layout ---- */
+main{max-width:1560px;margin:0 auto;padding:18px 22px 64px}
+.card{
+  background:var(--surface-1);border:1px solid var(--border);border-radius:12px;
+  padding:15px 17px;margin-bottom:14px;position:relative;
+}
+.card:last-child{margin-bottom:0}
+.card>header{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:11px}
+.card h2{font-size:14px;letter-spacing:-.005em;display:flex;align-items:baseline;gap:7px}
+.card h2 .u{color:var(--muted);font-weight:400;font-size:12.5px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.grid2>.card{margin-bottom:0}
+@media (max-width:1060px){.grid2{grid-template-columns:1fr}.grid2>.card{margin-bottom:14px}}
+.stale{opacity:.55;transition:opacity .15s}
+
+/* ---- tabs ---- */
+.tabs{display:flex;gap:2px;margin:0 0 14px;border-bottom:1px solid var(--border)}
+.tabs button{
+  border:0;background:transparent;color:var(--text-2);font:inherit;font-size:13.5px;
+  padding:9px 15px;cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px;
+}
+.tabs button:hover{color:var(--text-1)}
+.tabs button[aria-selected="true"]{color:var(--s1);border-bottom-color:var(--s1);font-weight:600}
+.tabs .count{
+  margin-left:6px;font-size:11px;padding:1px 6px;border-radius:999px;
+  background:var(--wash);color:var(--muted);font-weight:400;
+}
+.tabs button[aria-selected="true"] .count{background:var(--s1);color:#fff}
+
+/* ---- info disclosure (the long explanation lives behind this, not on the canvas) ---- */
+.ibtn{
+  border:1px solid var(--border);background:transparent;color:var(--muted);
+  width:19px;height:19px;border-radius:50%;font:inherit;font-size:11px;line-height:1;
+  cursor:pointer;padding:0;flex:none;
+}
+.ibtn:hover{color:var(--text-1);background:var(--wash)}
+.ibtn[aria-expanded="true"]{background:var(--s1);border-color:var(--s1);color:#fff}
+.infobox{
+  color:var(--text-2);font-size:12.5px;line-height:1.6;max-width:82ch;
+  background:var(--wash);border-radius:9px;padding:11px 13px;margin:-2px 0 12px;
+}
+.infobox code{background:var(--surface-1);padding:1px 5px;border-radius:4px;font-size:11.5px}
+
+/* ---- stat tiles ---- */
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin-bottom:14px}
+.tile{background:var(--surface-1);border:1px solid var(--border);border-radius:12px;padding:13px 15px}
+.tile .k{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px}
+.tile .v{font-size:29px;line-height:1.15;margin-top:3px;letter-spacing:-.02em}
+.tile .v .unit{font-size:15px;color:var(--text-2);margin-left:2px}
+.tile .m{font-size:12px;color:var(--text-2);margin-top:3px;min-height:18px}
+/* The hero only takes two columns once there is room for the other three
+   beside it; below that it would push one tile onto a lonely second row. */
+@media (min-width:1200px){.tile.hero{grid-column:span 2}.tile.hero .v{font-size:42px}}
+
+/* health strip — the two diagnostics that are not headline numbers */
+.health{
+  display:flex;align-items:center;gap:20px;flex-wrap:wrap;
+  background:var(--surface-1);border:1px solid var(--border);border-radius:10px;
+  padding:9px 15px;margin-bottom:14px;font-size:12.5px;color:var(--text-2);
+}
+.health .h{display:inline-flex;align-items:center;gap:7px}
+.health .h b{font-weight:600;color:var(--text-1);font-variant-numeric:tabular-nums}
+.health .sep{width:1px;height:14px;background:var(--border)}
+
+/* ---- status chips (icon + label, never colour alone) ---- */
+.chip{display:inline-flex;align-items:flex-start;gap:5px;font-size:12px}
+.chip .g{width:14px;height:14px;flex:none;margin-top:2px}
+table.data .chip{white-space:nowrap;align-items:center}
+table.data .chip .g{margin-top:0}
+.health .chip{align-items:center}.health .chip .g{margin-top:0}
+.chip.degraded{color:var(--critical)} .chip.normal{color:var(--good)}
+.chip.unknown{color:var(--muted)}
+
+/* ---- charts ---- */
+.plot{position:relative;width:100%}
+.plot svg{display:block;width:100%;overflow:visible}
+.legend{display:flex;flex-wrap:wrap;gap:6px 16px;margin:0 0 10px}
+.legend .li{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-2);cursor:default}
+.legend .sw{width:10px;height:10px;border-radius:3px;flex:none}
+.legend .li.off{opacity:.4}
+.tip{
+  position:absolute;pointer-events:none;z-index:8;min-width:150px;
+  background:var(--surface-1);border:1px solid var(--border);border-radius:9px;
+  padding:8px 10px;font-size:12px;box-shadow:0 6px 22px rgba(0,0,0,.14);
+  color:var(--text-1);
+}
+.tip .t{color:var(--muted);margin-bottom:5px;font-variant-numeric:tabular-nums}
+.tip table{border-collapse:collapse;width:100%}
+.tip td{padding:1px 0}
+.tip td.n{text-align:right;padding-left:12px;font-variant-numeric:tabular-nums;color:var(--text-1)}
+.tip .sw{width:9px;height:9px;border-radius:3px;display:inline-block;margin-right:6px}
+.empty{color:var(--muted);font-size:13px;padding:22px 4px;text-align:center}
+
+/* ---- ribbon ---- */
+.ribbon{margin-top:10px;border-top:1px solid var(--grid);padding-top:10px}
+.ribbon .rr{display:flex;align-items:center;gap:10px;margin-bottom:3px}
+.ribbon .nm{width:236px;flex:none;font-size:11.5px;color:var(--text-2);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;align-items:center;gap:6px}
+.ribbon .track{flex:1;height:9px;border-radius:3px;overflow:hidden;display:flex;background:var(--wash)}
+.ribbon .track i{display:block;height:100%}
+
+/* ---- tables ---- */
+/* wide content scrolls inside its own box — the page body never scrolls sideways */
+.tablewrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+table.data{width:100%;border-collapse:collapse;font-size:12.5px;min-width:780px}
+table.data th{
+  text-align:left;font-weight:600;color:var(--muted);font-size:11.5px;
+  padding:6px 10px 6px 0;border-bottom:1px solid var(--grid);white-space:nowrap;
+}
+table.data th.n,table.data td.n{text-align:right;font-variant-numeric:tabular-nums}
+table.data td{padding:7px 10px 7px 0;border-bottom:1px solid var(--grid);vertical-align:middle}
+table.data tr:last-child td{border-bottom:0}
+table.data td.name{white-space:nowrap}
+.podname{display:inline-flex;align-items:center;gap:7px}
+.podname .sw{width:10px;height:10px;border-radius:3px;flex:none}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;color:var(--muted)}
+.dim{color:var(--muted)}
+
+/* ---- matrix ---- */
+.matrix{overflow-x:auto;padding-bottom:4px}
+.mgrid{display:grid;gap:2px;min-width:min-content;justify-content:start}
+.mgrid .h{font-size:11px;color:var(--muted);padding:2px 4px;white-space:nowrap;
+  display:flex;align-items:center}
+.mgrid .h.col{justify-content:center;text-align:center}
+.mgrid .h.row{justify-content:flex-end;text-align:right;max-width:170px;overflow:hidden;text-overflow:ellipsis}
+.mgrid .c{
+  border-radius:4px;min-height:34px;display:flex;align-items:center;justify-content:center;
+  font-size:11.5px;font-variant-numeric:tabular-nums;cursor:default;
+}
+.mgrid .c.na{background:var(--wash);color:var(--muted)}
+.scalebar{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:11.5px;color:var(--muted)}
+.scalebar .steps{display:flex;gap:2px}
+.scalebar .steps i{width:26px;height:10px;border-radius:2px;display:block}
+
+/* ---- bars ---- */
+.bars{display:flex;flex-direction:column;gap:8px}
+.bars .row{display:grid;grid-template-columns:180px 1fr 62px;gap:10px;align-items:center}
+.bars .lbl{font-size:12px;color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  display:flex;align-items:center;gap:6px}
+.bars .track{background:var(--wash);border-radius:0 4px 4px 0;height:16px;position:relative}
+.bars .track i{display:block;height:100%;border-radius:0 4px 4px 0;background:var(--s1)}
+.bars .val{font-size:12px;text-align:right;font-variant-numeric:tabular-nums;color:var(--text-1)}
+
+/* ---- events ---- */
+.events{max-height:none;overflow-y:auto}
+.ev{display:grid;grid-template-columns:74px 96px 1fr;gap:10px;padding:6px 0;
+  border-bottom:1px solid var(--grid);font-size:12.5px;align-items:start}
+.ev:last-child{border-bottom:0}
+.ev .ts{color:var(--muted);font-variant-numeric:tabular-nums}
+.ev .kd{display:flex;align-items:center;gap:6px;color:var(--text-2);font-size:11.5px}
+.ev .kd .g{width:13px;height:13px;flex:none}
+.ev.critical .kd{color:var(--critical)} .ev.warning .kd{color:var(--serious)}
+.ev.good .kd{color:var(--good)}
+.ev .tx{color:var(--text-1)}
+.ev .tx b{font-weight:600}
+
+details.tableview{margin-top:12px}
+details.tableview summary{font-size:12px;color:var(--text-2);cursor:pointer}
+details.tableview[open] summary{margin-bottom:8px}
+.note{font-size:12px;color:var(--text-2);background:var(--wash);border-radius:8px;
+  padding:9px 11px;margin-top:10px}
+.note.warn{color:var(--text-1);border-left:3px solid var(--warning)}
+.controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+.controls label{font-size:12px;color:var(--muted)}
+.alerts{max-width:1560px;margin:0 auto;padding:12px 22px 0}
+.alerts:empty{padding:0}
+.alert{display:flex;align-items:flex-start;gap:8px;font-size:12.5px;padding:9px 12px;border-radius:9px;
+  background:var(--wash);border-left:3px solid var(--critical);margin-bottom:8px;color:var(--text-1)}
+.alert.warn{border-left-color:var(--warning)}
+.alert .g{width:14px;height:14px;flex:none;margin-top:2px;color:var(--critical)}
+.alert.warn .g{color:var(--serious)}
+.card>header .seg{margin-left:auto}
+.card>header .ibtn+.seg{margin-left:auto}
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand">
+    <h1>gSonar</h1>
+    <span class="sub"><span data-i18n="app.sub"></span> · <span id="nodeName">—</span></span>
+  </div>
+  <div class="spacer"></div>
+  <span class="pill" id="pillAgent"><span class="dot"></span><span>agent</span></span>
+  <span class="pill" id="pillFresh"><span class="dot"></span><span>telemetry</span></span>
+  <span class="pill" id="pillMode"><span class="dot"></span><span>sharing</span></span>
+  <button class="btn" id="langBtn">EN</button>
+  <button class="btn" id="themeBtn">◐</button>
+</div>
+
+<div class="filterbar">
+  <label data-i18n="filter.window"></label>
+  <div class="seg" id="segWindow">
+    <button data-w="300" data-i18n="win.5m"></button>
+    <button data-w="900" aria-pressed="true" data-i18n="win.15m"></button>
+    <button data-w="1800" data-i18n="win.30m"></button>
+    <button data-w="3600" data-i18n="win.1h"></button>
+  </div>
+  <label data-i18n="filter.node"></label>
+  <select id="nodeSel"></select>
+  <label data-i18n="filter.gpu"></label>
+  <select id="gpuSel"></select>
+  <div class="spacer" style="flex:1"></div>
+  <button class="btn" id="pauseBtn" aria-pressed="false" data-i18n="btn.pause"></button>
+  <span class="pill" id="pillUpd"><span>—</span></span>
+</div>
+
+<div class="alerts" id="nodeAlerts"></div>
+
+<main>
+  <section class="kpis" id="kpis"></section>
+  <section class="health" id="health"></section>
+
+  <nav class="tabs" id="tabs" role="tablist">
+    <button role="tab" data-tab="overview" aria-selected="true" data-i18n="tab.overview"></button>
+    <button role="tab" data-tab="signals" aria-selected="false" data-i18n="tab.signals"></button>
+    <button role="tab" data-tab="attrib" aria-selected="false" data-i18n="tab.attrib"></button>
+    <button role="tab" data-tab="events" aria-selected="false"><span data-i18n="tab.events"></span><span class="count" id="evCount">0</span></button>
+  </nav>
+
+  <!-- ======== 개요 ======== -->
+  <div class="tabpanel" data-panel="overview">
+    <section class="card">
+      <header>
+        <h2 data-i18n="card.ghat"></h2>
+        <button class="ibtn" data-info aria-expanded="false">?</button>
+      </header>
+      <div class="infobox" hidden data-i18n-html="why.ghat"></div>
+      <div class="legend" id="legGhat"></div>
+      <div class="plot" id="plotGhat"></div>
+      <div class="ribbon" id="ribbon"></div>
+    </section>
+
+    <section class="card">
+      <header>
+        <h2 data-i18n="card.table"></h2>
+        <button class="ibtn" data-info aria-expanded="false">?</button>
+      </header>
+      <div class="infobox" hidden data-i18n-html="why.table"></div>
+      <div id="podTable"></div>
+    </section>
+  </div>
+
+  <!-- ======== 신호 ======== -->
+  <div class="tabpanel" data-panel="signals" hidden>
+    <section class="card">
+      <header>
+        <h2><span data-i18n="card.s"></span><span class="u" data-i18n="card.sSub"></span></h2>
+        <button class="ibtn" data-info aria-expanded="false">?</button>
+      </header>
+      <div class="infobox" hidden data-i18n-html="why.s"></div>
+      <div class="legend" id="legS"></div>
+      <div class="plot" id="plotS"></div>
+    </section>
+
+    <div class="grid2">
+      <section class="card">
+        <header>
+          <h2 data-i18n="card.launch"></h2>
+          <button class="ibtn" data-info aria-expanded="false">?</button>
+        </header>
+        <div class="infobox" hidden data-i18n-html="why.launch"></div>
+        <div class="legend" id="legLaunch"></div>
+        <div class="plot" id="plotLaunch"></div>
+      </section>
+      <section class="card">
+        <header>
+          <h2 data-i18n="card.wait"></h2>
+          <button class="ibtn" data-info aria-expanded="false">?</button>
+        </header>
+        <div class="infobox" hidden data-i18n-html="why.wait"></div>
+        <div class="legend" id="legWait"></div>
+        <div class="plot" id="plotWait"></div>
+      </section>
+    </div>
+  </div>
+
+  <!-- ======== 귀속 ======== -->
+  <div class="tabpanel" data-panel="attrib" hidden>
+    <div class="grid2">
+      <section class="card">
+        <header>
+          <h2 data-i18n="card.share"></h2>
+          <button class="ibtn" data-info aria-expanded="false">?</button>
+          <div class="seg" id="segShare">
+            <button data-m="share" aria-pressed="true" data-i18n="share.mode.share"></button>
+            <button data-m="contrib" data-i18n="share.mode.contrib"></button>
+          </div>
+        </header>
+        <div class="infobox" hidden id="whyShare"></div>
+        <div id="shareMatrix"></div>
+      </section>
+      <section class="card">
+        <header>
+          <h2 data-i18n="card.probe"></h2>
+          <button class="ibtn" data-info aria-expanded="false">?</button>
+        </header>
+        <div class="infobox" hidden data-i18n-html="why.probe"></div>
+        <div class="controls">
+          <label data-i18n="probe.node"></label><select id="probeNode"></select>
+          <label data-i18n="probe.gpu"></label><select id="probeGpu"></select>
+          <label data-i18n="probe.cycles"></label><input type="number" id="probeCycles" value="6" min="1" max="30" style="width:66px">
+          <button class="btn danger" id="probeBtn" data-i18n="probe.run"></button>
+          <button class="btn" id="baselineBtn" data-i18n="probe.baseline"></button>
+        </div>
+        <div id="probeOut"></div>
+      </section>
+    </div>
+  </div>
+
+  <!-- ======== 이벤트 ======== -->
+  <div class="tabpanel" data-panel="events" hidden>
+    <section class="card">
+      <header>
+        <h2 data-i18n="card.events"></h2>
+        <button class="ibtn" data-info aria-expanded="false">?</button>
+      </header>
+      <div class="infobox" hidden data-i18n-html="why.events"></div>
+      <div class="events" id="events"></div>
+    </section>
+  </div>
+</main>
+
+<script src="i18n.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -29,8 +29,9 @@ isolation run.
 | `collector/` | C loader/collector: attaches uprobes via bpftime, drains aggregate maps at 100 ms, streams sync events |
 | `bpf/` | eBPF program (runs in userspace via bpftime; 42 attach points on `libcuda.so.1`) |
 | `webhook/` | Mutating admission webhook: injects `LD_PRELOAD` instrumentation into GPU pods |
-| `deploy/` | DaemonSet, webhook manifests, runner pod |
-| `docs/` | [Architecture](docs/architecture.md) · [HTTP API](docs/api.md) · [Instrumented symbols](docs/symbols.md) |
+| `dashboard/` | Read-only web UI over the agent's CSV + `/status` (no registry, no CDN, page embedded in the binary) |
+| `deploy/` | DaemonSet, webhook manifests, runner pod, dashboard |
+| `docs/` | [Architecture](docs/architecture.md) · [HTTP API](docs/api.md) · [Dashboard](docs/dashboard.md) · [Instrumented symbols](docs/symbols.md) |
 | `evaluation/` | Paper reproduction kits — see [SETUP](evaluation/SETUP.md) and [REPRODUCING](evaluation/REPRODUCING.md) |
 
 ## Requirements
@@ -58,6 +59,9 @@ cd deploy/webhook && ./deploy.sh && ./verify.sh
 
 # 4. Deploy the node agent
 kubectl apply -f deploy/agent-daemonset.yaml
+
+# 5. (optional) Deploy the dashboard
+kubectl apply -f deploy/dashboard-daemonset.yaml
 ```
 
 Workload pods are instrumented automatically when their namespace carries the
@@ -76,6 +80,31 @@ curl -X POST "http://<node-ip>:8787/probe/rotate?gpu=0&cycles=12"
 ```
 
 See [docs/api.md](docs/api.md) for the full API.
+
+## Dashboard
+
+```
+http://<gpu-node-ip>:8788      # served next to the agent's API
+http://<any-node-ip>:30788     # NodePort
+```
+
+Per-pod slowdown `Ĝ` and interference signal `S` over time with the detection
+threshold, offered load and GPU-wait pressure stacked by pod, the passive
+responsibility-share matrix (one per GPU), the freeze-probe relief matrix and
+harm scores, and an event log covering status transitions, baselines maturing,
+and the two data-quality faults that otherwise read as "quiet" (an
+uninstrumented GPU process, and ring-buffer drops).
+
+Whichever instance the browser reaches aggregates the others — peers are
+discovered from the DaemonSet's own EndpointSlices — so one URL covers a
+multi-node, multi-GPU cluster, with **Node** and **GPU** filters in the header.
+The page is available in English and Korean.
+
+It is a viewer: it reads the CSV the agent already writes and the `/status` it
+already serves, adds nothing to the measurement path, and can be deleted
+without affecting anything else. The freeze probes are the one thing it can
+write, and only on an explicit click. See
+[docs/dashboard.md](docs/dashboard.md).
 
 ## Paper
 

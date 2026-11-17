@@ -1,7 +1,7 @@
 # gSonar (bpftime) — build / node staging / run
 #
 # This directory is self-contained:
-#   make build     build the collector (C) + agent (Go)
+#   make build     build the collector (C) + agent (Go) + webhook + dashboard
 #   make stage     stage runtime+binaries to the GPU node (/opt/gsonar)
 #   make test      go test ./...
 #   make clean     remove build artifacts
@@ -36,7 +36,7 @@ VMLINUX := $(if $(wildcard $(BPFTIME)/third_party/vmlinux/vmlinux.h),$(BPFTIME)/
 INCLUDES:= -I$(OUTPUT) $(LIBBPF_INC) -I$(dir $(VMLINUX)) -Icollector
 CFLAGS  := -g -Wall -O2
 
-.PHONY: all build test test-webhook test-agent stage clean check-bpftime
+.PHONY: all build test test-webhook test-agent test-dashboard stage clean check-bpftime
 
 all: build
 
@@ -46,7 +46,7 @@ check-bpftime:
 	@test -f $(BPFTIME_RT)/libbpftime-agent.so || { echo "runtime missing: $(BPFTIME_RT)"; exit 1; }
 
 # ---- Build ----
-build: bin/gsonar bin/gsonar-agent bin/gsonar-webhook
+build: bin/gsonar bin/gsonar-agent bin/gsonar-webhook bin/gsonar-dashboard
 
 $(OUTPUT):
 	mkdir -p $(OUTPUT)
@@ -77,11 +77,20 @@ bin/gsonar-webhook: webhook/main.go
 	@mkdir -p bin
 	$(GO) build -o bin/gsonar-webhook ./webhook
 
+# read-only web UI over the agent's CSV + /status. stdlib only; the page is
+# embedded in the binary so the node needs no registry and no CDN.
+bin/gsonar-dashboard: $(wildcard dashboard/*.go dashboard/ui/*)
+	@mkdir -p bin
+	$(GO) build -o bin/gsonar-dashboard ./dashboard
+
 test: 
 	$(GO) test ./...
 
 test-webhook:
 	$(GO) test ./webhook/
+
+test-dashboard:
+	$(GO) test ./dashboard/
 
 test-agent:
 	$(GO) test ./agent/
@@ -95,7 +104,8 @@ stage: build
 	@cp $(BPFTIME_RT)/libbpftime-agent.so $(BPFTIME_RT)/libbpftime-syscall-server.so \
 	    $(BPFTIME_RT)/libbpftime-agent-transformer.so $(OUTPUT)/stage/rt/ 2>/dev/null || true
 	@strip --strip-unneeded $(OUTPUT)/stage/rt/*.so 2>/dev/null || true
-	@cp bin/gsonar bin/gsonar-agent bin/gsonar-webhook $(OUTPUT)/stage/
+	@cp bin/gsonar bin/gsonar-agent bin/gsonar-webhook bin/gsonar-dashboard $(OUTPUT)/stage/
+	@[ -f bin/gsonar-agent.v1 ] && cp bin/gsonar-agent.v1 $(OUTPUT)/stage/ || true   # earlier agent build, for A/B runs
 	@for l in libelf.so.1 libz.so.1; do \
 	    f=$$(find /usr/lib /lib -name $$l 2>/dev/null | head -1); \
 	    [ -n "$$f" ] && cp -L $$f $(OUTPUT)/stage/libs/; done
@@ -109,8 +119,8 @@ stage: build
 	@kubectl exec $(RUNNER) -- chroot /host sh -c \
 	    'rm -rf $(NODE_PREFIX) && mkdir -p $(NODE_PREFIX) && \
 	     tar xzf /tmp/gsonar-stage.tgz -C $(NODE_PREFIX) && \
-	     chmod +x $(NODE_PREFIX)/gsonar $(NODE_PREFIX)/gsonar-agent \
-	              $(NODE_PREFIX)/gsonar-webhook && \
+	     chmod +x $(NODE_PREFIX)/gsonar $(NODE_PREFIX)/gsonar-agent* \
+	              $(NODE_PREFIX)/gsonar-webhook $(NODE_PREFIX)/gsonar-dashboard && \
 	     mkdir -p $(NODE_PREFIX)/.bpftime && chmod 777 $(NODE_PREFIX) $(NODE_PREFIX)/.bpftime && \
 	     rm -f /tmp/gsonar-stage.tgz && ls $(NODE_PREFIX)'
 	@echo ">> staging complete"

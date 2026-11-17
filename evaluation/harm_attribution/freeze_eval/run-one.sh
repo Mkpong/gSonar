@@ -4,18 +4,20 @@
 # Session = (combination, mode): [clean start] → [3-pod co-location: warm-up 60 s
 #   + measurement 90 s = contention reference] → [freeze-one rotation (adaptive)]
 #   → [collect]. No removal phase, so ~6 min per session.
-# Usage: ./run-one.sh <c3|c4> [ts|mps]
+# Usage: ./run-one.sh <c3|c4> [ts|mps] [rep]
 #   c3 = r50train r50infer r18infer,  c4 = r50train r50infer vllm
 set -uo pipefail
 cd "$(dirname "$0")"
+source ../../lib/node.sh "$@"   # per-node isolation: namespace, agent DS, runner, IP
 
 CFG=${1:?c3|c4}
 MODE=${2:-ts}
-NS=gsonar-test
+NS=$NS_TEST
 NODE=${GPU_NODE:?set GPU_NODE to the GPU node name}
 NODE_IP=${NODE_IP:?set NODE_IP to the GPU node IP}
 RUNNER=${RUNNER:-gsonar-runner}
-OUT=results/$CFG-$MODE
+REP=${3:-}
+OUT=results/$CFG-$MODE${REP:+-r$REP}
 WARM_S=${WARM_S:-60}
 MEAS_S=${MEAS_S:-90}
 
@@ -37,7 +39,7 @@ finish(){ cleanup_pods
     kubectl label ns $NS gsonar.io/mps- >/dev/null 2>&1 || true
   fi
   if [ "${KEEP_DS:-0}" != "1" ]; then
-    kubectl delete -f agent-daemonset.yaml --ignore-not-found >/dev/null 2>&1
+    agent_manifest | kubectl delete -f - --ignore-not-found >/dev/null 2>&1
     echo ">>> DaemonSet torn down"
   fi; }
 trap finish EXIT
@@ -58,9 +60,9 @@ for i in $(seq 1 24); do
 done
 mark preclean_done
 
-kubectl apply -f agent-daemonset.yaml >/dev/null
-kubectl -n gsonar-system rollout restart ds/gsonar-agent >/dev/null 2>&1
-kubectl -n gsonar-system rollout status ds/gsonar-agent --timeout=120s >/dev/null || fail "DS start failed"
+agent_manifest | kubectl apply -f - >/dev/null
+kubectl -n gsonar-system rollout restart ds/$AGENT_DS >/dev/null 2>&1
+kubectl -n gsonar-system rollout status ds/$AGENT_DS --timeout=120s >/dev/null || fail "DS start failed"
 for i in $(seq 1 18); do api /status | grep -q unix_ms && break; sleep 5; done
 api /status | grep -q unix_ms || fail "API not responding"
 if [ "$MODE" = mps ]; then

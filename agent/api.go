@@ -92,7 +92,7 @@ func (s *apiServer) rotate(w http.ResponseWriter, r *http.Request) {
 		return def
 	}
 	res, err := s.eng.rotate(qi("gpu", 0), int64(qi("freeze_ms", 800)), qi("cycles", 3),
-		int64(qi("gap_ms", 0)), qi("adaptive", 1) != 0, r.URL.Query().Get("uid"))
+		int64(qi("gap_ms", 0)), qi("adaptive", 1) != 0, r.URL.Query().Get("uid"), qi("fixed", 0) != 0)
 	if err != nil {
 		writeJSON(w, errCode(err), map[string]string{"error": err.Error()})
 		return

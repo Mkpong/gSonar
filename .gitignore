@@ -8,3 +8,39 @@ __pycache__/
 
 # Kit run artifacts
 evaluation/**/results/
+
+# Local Python environment
+.venv-plot/
+
+# Local-only experiment material (kept on disk, not published).
+# The paper kits stay; they need evaluation/lib/node.sh, which is published.
+evaluation/extended/
+evaluation/revision/
+evaluation/PARALLEL.md
+evaluation/workspace.sh
+evaluation/workload/aggr_kinds.py
+evaluation/**/logs/
+evaluation/**/out/
+*.q
+
+# Data and generated files
+*.csv
+*.tsv
+*.jsonl
+*.log
+*.db
+*.npy
+*.npz
+*.pt
+*.pth
+*.safetensors
+*.nsys-rep
+*.sqlite
+*.png
+*.pdf
+*.pptx
+*.docx
+*.tar
+*.tar.gz
+*.zip
+*.patch

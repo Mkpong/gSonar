@@ -1,9 +1,6 @@
-// assess.go — emits gSonar's **assessment results as system output**.
-//
-// Until now Ĝ (estimated slowdown), confidence, detection status, and φ̂ (aggressor
-// contribution) existed only in offline analysis scripts. That makes the lines in the E2E
-// figures "values reconstructed post hoc from CSV" rather than "values the system produced".
-// This file closes that gap.
+// assess.go — emits gSonar's **assessment results as system output**: Ĝ (estimated
+// slowdown), confidence, detection status, and φ̂ (aggressor contribution) are produced
+// by the agent itself, not reconstructed from the CSV afterwards.
 //
 // Two design decisions:
 //
@@ -13,7 +10,9 @@
 //     Without a baseline we do not estimate; we **declare "unknown"**.
 //     The v2 package is left untouched; only the fingerprint path is queried directly here.
 //
-//  2. **Emit both quantification estimators.** Which one goes into the paper is decided by data.
+//  2. **Emit every quantification estimator side by side**; GPrimary is the reported one.
+//     - service span: Ĝ = class-weighted ratio of current to quiet GPU service spans
+//     (event-synchronised servers: ratio of decode-step periods)
 //     - dilution: Ĝ = 1 + clip(a+b·wf)(S−1)   — paper Eq. 1
 //     - syncrate: Ĝ = baseline sync rate / current sync rate
 //     (based on the measurement that syncs per iteration are invariant to contention —
@@ -22,10 +21,12 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"gsonar/internal/decide"
 	"gsonar/internal/fingerprint"
@@ -94,26 +95,51 @@ type baseRec struct {
 	// into +15.1% vs -11.7% (measured). An order-invariant statistic is required. The mean
 	// was chosen and the median discarded; see the mean() comment for the history.
 	waitMs []float64
+	// Service-span samples: for quiet-window syncs that carry a span, the span and
+	// that same sync's wait, appended in pairs. wf = Σwait/Σspan is then the fraction of
+	// the pod's *service* time blocked on the GPU — the paper's wf = W_base/T_solo with
+	// T_solo the time the application spends inside a unit of work, not between units.
+	spanMs, spanW []float64
+	spanN         []float64 // that sync's launchSeq — the work class used by GSpan
+	// Ablation shadows (logging only; never read by any decision). rawWait/rawSpan:
+	// the same quiet-window samples without the boundary-straddle exclusion. loWait/loSpan:
+	// samples from ticks that pass only the launch/wait-rate silence test, without the
+	// occupancy evidence (in-flight sync map, event-interval waiting).
+	rawWait, rawSpan, loWait, loSpan []float64
 	// Per-sync wait baseline per sync kind. Kinds differ in physical meaning and magnitude
 	// (measured: training str 3.02ms / inference ctx 0.56ms / vLLM evt 0.42ms — a 7×
 	// spread), so a pooled baseline makes the signal wobble whenever the mix shifts.
 	kindMs map[string]float64
 	kindN  map[string]int
+	// Staleness (basestore.go): work signature, and fresh quiet events being
+	// compared against the stored mean.
+	sig      sigState
+	fresh    []float64
+	freshRef float64
+	freshMs  float64
+	quietMs  float64
 }
 
 type assessment struct {
-	Label      string
-	Identity   string
-	GPU        int
-	SyncKind   string             // dominant sync kind (str/ctx/evt)
-	KindS      map[string]float64 // per-kind signal ratio
-	Status     string             // "unknown" | "normal" | "degraded"
-	Confidence string             // "none" | "high"
-	WfMature   bool               // whether the measured-wf (GDilution) gate is met — for probe target selection
-	BaselineMs float64            // per-sync wait baseline
-	SignalS    float64            // S = current wait / baseline
-	GDilution  float64            // dilution-model slowdown estimate
-	GSyncRate  float64            // sync-rate-based slowdown estimate
+	Label         string
+	Identity      string
+	GPU           int
+	SyncKind      string             // dominant sync kind (str/ctx/evt)
+	KindS         map[string]float64 // per-kind signal ratio
+	Status        string             // "unknown" | "normal" | "degraded"
+	Confidence    string             // "none" | "high"
+	WfMature      bool               // whether the measured-wf (GDilution) gate is met — for probe target selection
+	BaselineReset string             // "signature" | "drift" when this pod's baseline was dropped this tick
+	BaselineMs    float64            // per-sync wait baseline
+	SignalS       float64            // S = current wait / baseline
+	GDilution     float64            // dilution-model slowdown estimate
+	GSyncRate     float64            // sync-rate-based slowdown estimate
+	GSpan         float64            // service-span ratio: median current span ÷ median quiet span
+	GSpanMean     float64            // the same with means
+	GStep         float64            // step-period ratio, for event-synchronised servers
+	GPrimary      float64            // the reported slowdown: GStep for event-sync pods, else GSpan
+	Shadow        [6]float64         // ablation shadow baselines (logging only), names in shadowNames
+	GUnit         float64            // span coverage-weighted: 1 + c·(GSpan−1), c = quiet Σspan/Σclipped gap
 	// Share is the per-neighbor **responsibility fraction** (sums to 1.0). Available even
 	// without a baseline — it is computed from observed occupancy alone. Contrib multiplies
 	// it by the excess, an absolute quantity, and therefore needs a baseline. Even in
@@ -163,9 +189,16 @@ type assessor struct {
 	// (measured e7 MPS: samples harvested in the gap ticks between vit bursts were GT+20% —
 	// the cause of MPS fake-quiet natural maturation).
 	quietSince map[string]int64
+	loSince    map[string]int64 // streak start under the launch-only quiet test (ablation shadow)
 	p          decide.Params
 	dilA       float64
 	dilB       float64
+	// Baseline lifecycle (basestore.go).
+	persistDir string
+	lastSave   time.Time
+	dirty      bool
+	resets     []resetEvent
+	resetAt    map[string]resetEvent
 }
 
 // newAssessor — does not depend on the v2 fingerprint.Store. The baseline is the mean of
@@ -176,7 +209,8 @@ type assessor struct {
 func newAssessor(a, b float64) *assessor {
 	return &assessor{log: newEventLog(retainMs), base: map[string]*baseRec{},
 		since: map[uint64]int64{}, probing: map[string]bool{},
-		quietSince: map[string]int64{}, p: decide.Default(), dilA: a, dilB: b}
+		quietSince: map[string]int64{}, loSince: map[string]int64{}, p: decide.Default(), dilA: a, dilB: b,
+		resetAt: map[string]resetEvent{}}
 }
 
 // loadProbing re-reads the active-probe state file. One pod UID per line.
@@ -236,6 +270,20 @@ func (a *assessor) setProbing(uids []string, now int64) {
 
 // addEvent receives the individual sync completion events streamed by the loader (kind=sevt).
 func (a *assessor) addEvent(pod string, e syncEvent) { a.log.add(pod, e) }
+
+// syncTimes lists, per pod, the completion times of work syncs (launchSeq>0) in the
+// tick ending at now — the probe engine's input for sync-interval relief.
+func (a *assessor) syncTimes(now, tickMs int64) map[string][]int64 {
+	out := map[string][]int64{}
+	for pod := range a.log.ev {
+		for _, e := range a.log.since(pod, now-tickMs, now) {
+			if e.launchSeq > 0 {
+				out[pod] = append(out[pod], e.ms)
+			}
+		}
+	}
+	return out
+}
 
 // markDrop records a ringbuf loss. Event-based assessment over any window containing the
 // loss interval cannot be trusted, so "unknown" is held for the duration — silent loss is
@@ -337,7 +385,7 @@ func (a *assessor) observe(now int64, sigs []fingerprint.PodSignal, sec float64,
 		busy[q.label] = q.inflightMs
 	}
 	for i, p := range sigs {
-		if p.Identity == "" || p.SyncCnt == 0 {
+		if p.Identity == "" || (p.SyncCnt == 0 && p.Launches == 0) {
 			continue
 		}
 		r := a.base[p.Identity]
@@ -345,13 +393,26 @@ func (a *assessor) observe(now int64, sigs []fingerprint.PodSignal, sec float64,
 			r = &baseRec{kindMs: map[string]float64{}, kindN: map[string]int{}}
 			a.base[p.Identity] = r
 		}
+		// The work signature must see every tick with activity, including ticks with
+		// launches but no completed sync. Skipping those (as the rest of this loop does)
+		// drops the launches submitted in them, and the dropped share grows when contention
+		// stretches iterations, so per-second launches/sync and threads/sync fall below
+		// their reference and the signature fires falsely. Probed (frozen) pods are skipped
+		// inside.
+		if !a.probing[p.Label] && a.trackSignature(p.Identity, r, p.Launches, p.Threads, p.SyncCnt, sec, now) {
+			continue
+		}
+		if p.SyncCnt == 0 {
+			continue
+		}
 		// Own-state (launch/sync) history accumulates **independently of neighbors**.
 		// Collected only inside windows, checkpoint intervals would become the majority of
 		// samples (the windows are exactly each other's save intervals), contaminating the
 		// discriminator itself. Over all intervals, the training loop dominates.
-		if lp := p.LaunchPS * sec / float64(p.SyncCnt); lp > 0 && len(r.lps) < 4000 {
-			r.lps = append(r.lps, lp)
+		if lp := p.LaunchPS * sec / float64(p.SyncCnt); lp > 0 {
+			r.lps = appendCap(r.lps, lp, sampleCap)
 		}
+		a.shadowLaunchOnly(sigs, i, r, sec, now)
 		if !a.quiet(sigs, i, busy, now) {
 			delete(a.quietSince, p.Label)
 			continue
@@ -380,9 +441,22 @@ func (a *assessor) observe(now int64, sigs []fingerprint.PodSignal, sec float64,
 		// windows = 50 samples). Counting events yields hundreds from the same window, and
 		// each event's full interval can be tested for lying inside the window.
 		straddle := false
+		var fresh []float64
+		// Only ticks where the pod runs its normal loop feed the per-sync baseline.
+		// A checkpoint fires many cheap syncs (launch/sync collapses, measured
+		// 228 → 61); those waits describe the save path, not an iteration. The
+		// same gate already guarded wf; per-sync samples had relied on the old
+		// 4000-sample hard stop, which hid the gap until the window started sliding.
+		loop := r.working(uint64(p.LaunchPS*sec), p.SyncCnt)
 		for _, e := range a.log.since(p.Label, now-int64(sec*1000), now) {
 			if e.waitMs <= 0 {
 				continue
+			}
+			if e.launchSeq != 0 && loop { // ablation shadow: no straddle exclusion
+				r.rawWait = appendCap(r.rawWait, e.waitMs, sampleCap)
+				if e.spanMs > 0 {
+					r.rawSpan = appendCap(r.rawSpan, e.spanMs, sampleCap)
+				}
 			}
 			// Probe window: a sync started before the freeze includes a contention
 			// interval. Drop it from the samples and mark this tick's wf aggregation as
@@ -397,24 +471,33 @@ func (a *assessor) observe(now int64, sigs []fingerprint.PodSignal, sec float64,
 				straddle = true
 				continue
 			}
-			if len(r.waitMs) >= 4000 {
-				continue
-			}
 			// launchSeq==0 means this sync covered no kernels = a checkpoint's per-tensor
 			// copy. Not a training-loop value, so it is excluded from the baseline
 			// (measured: per-sync wait dropped to 1/10 and skewed the baseline 2×).
 			if e.launchSeq == 0 {
 				continue
 			}
-			r.waitMs = append(r.waitMs, e.waitMs)
+			if !loop {
+				continue
+			}
+			r.waitMs = appendCap(r.waitMs, e.waitMs, sampleCap)
+			fresh = append(fresh, e.waitMs)
+			if e.spanMs > 0 {
+				r.spanMs = appendCap(r.spanMs, e.spanMs, sampleCap)
+				r.spanW = appendCap(r.spanW, e.waitMs, sampleCap)
+				r.spanN = appendCap(r.spanN, float64(e.launchSeq), sampleCap)
+			}
+		}
+		if len(fresh) > 0 {
+			a.trackDrift(p.Identity, r, fresh, sec, now)
 		}
 		// Per-second wait for the wf measurement keeps the tick aggregate (an interval sum,
 		// so no discretization). But a tick in which a straddling sync returned inside the
 		// probe window carries that wait wholesale in the aggregate, so it is excluded
 		// (the boundary determination was done by the event loop above).
-		if p.WaitMsPS > 0 && len(r.waitMsPS) < 2000 && !straddle &&
+		if p.WaitMsPS > 0 && !straddle &&
 			r.working(uint64(p.LaunchPS*sec), p.SyncCnt) {
-			r.waitMsPS = append(r.waitMsPS, p.WaitMsPS)
+			r.waitMsPS = appendCap(r.waitMsPS, p.WaitMsPS, waitPSCap)
 		}
 		// The baseline sync rate is also measured as an **event rate**. With the tick
 		// aggregate (SyncCnt/sec), a checkpoint interval landing in a window spikes to
@@ -428,11 +511,27 @@ func (a *assessor) observe(now int64, sigs []fingerprint.PodSignal, sec float64,
 			}
 			r.samples++
 		}
-		// contention-free iteration time = consecutive sync gap (see the gapMs comment)
-		for _, g := range a.log.gaps(p.Label, now-int64(sec*1000), now) {
-			if g > 0 && len(r.gapMs) < 4000 {
-				r.gapMs = append(r.gapMs, g)
+		// contention-free iteration time = consecutive sync gap (see the gapMs comment).
+		// A gap is taken for every sync completing in this tick, measured from the previous
+		// sync of the same quiet streak — which may lie in an earlier tick. Pairing only
+		// syncs inside one 100 ms tick would drop every gap longer than a tick, i.e. the
+		// iteration-scale gaps of slow pods (bert's long gap of its two-sync iteration,
+		// vit-train's 325 ms iteration), which inflates wf (wfActive) and biases the gap
+		// ratio.
+		tickStart := now - int64(sec*1000)
+		from := a.quietSince[p.Label]
+		if from <= 0 || from > tickStart {
+			from = tickStart
+		}
+		var prev float64
+		for _, e := range a.log.since(p.Label, from, now) {
+			if e.launchSeq == 0 {
+				continue
 			}
+			if prev > 0 && e.ms > tickStart && e.at() > prev {
+				r.gapMs = appendCap(r.gapMs, e.at()-prev, sampleCap)
+			}
+			prev = e.at()
 		}
 	}
 	a.log.prune(now) // drop events outside the retention span (memory cap)
@@ -466,6 +565,11 @@ func (a *assessor) assess(now int64, sigs []fingerprint.PodSignal, sec float64,
 		r := assessment{Label: s.Label, Identity: s.Identity, GPU: s.GPU, Status: "unknown",
 			Confidence: "none", Share: map[string]float64{},
 			Contrib: map[string]float64{}, KindS: map[string]float64{}}
+		if e, ok := a.resetAt[s.Identity]; ok && now >= e.ms && now-e.ms < int64(sec*1000) {
+			r.BaselineReset = e.reason
+		}
+		w, wr, wl, sp, spr, spl := a.shadowMeans(s.Identity)
+		r.Shadow = [6]float64{w, wr, wl, sp, spr, spl}
 		if g := a.log.gaps(s.Label, now-2*windowMs, now); len(g) > 0 {
 			sort.Float64s(g)
 			r.SyncGapMs = g[len(g)/2]
@@ -544,7 +648,13 @@ func (a *assessor) assess(now int64, sigs []fingerprint.PodSignal, sec float64,
 		}
 		// MinSync is the count over v2's 1-second buckets = the same convention as events
 		// per window (1s).
-		if uint64(len(curWait)) < a.p.MinSync || s.LaunchPS <= 0 {
+		// Activity: a pod blocked in a sync submits nothing during that tick, and under
+		// time-slicing a slow pod (vit-train, ~650 ms iterations when contended) has many
+		// such 100 ms ticks. Gating on this tick's launches alone makes its status flip
+		// unknown/normal every other tick, so a sync completed within the last window also
+		// counts as active.
+		active := s.LaunchPS > 0 || len(a.log.since(s.Label, now-windowMs, now)) > 0
+		if uint64(len(curWait)) < a.p.MinSync || !active {
 			// Window with insufficient signal — no assessment ("unknown" is held).
 			// **The persistence timer is kept.** Clearing it here means a victim with
 			// periodic rests (400ms idle every 5 iters) resets the timer about every
@@ -576,7 +686,7 @@ func (a *assessor) assess(now int64, sigs []fingerprint.PodSignal, sec float64,
 		// baseRec.waitMsPS comment for why.
 		if b := a.base[s.Identity]; b != nil && b.samples >= readySamples && b.syncPS > 0 {
 			r.WfMature = true
-			wf := clip01(mean(b.waitMsPS) / 1000)
+			wf := wfActive(b)
 			g := clip01(a.dilA + a.dilB*wf)
 			r.GDilution = 1 + g*(r.SignalS-1)
 			// --- Quantification ② iteration-gap ratio ---
@@ -589,13 +699,58 @@ func (a *assessor) assess(now int64, sigs []fingerprint.PodSignal, sec float64,
 					r.GSyncRate = cg / bg
 				}
 			}
+			// --- Quantification ③ service-span ratio ---
+			if len(b.spanMs) >= readySamples {
+				var cs, cn []float64
+				collect := func(from int64) {
+					cs, cn = cs[:0], cn[:0]
+					for _, e := range a.log.since(s.Label, from, now) {
+						if e.launchSeq > 0 && e.spanMs > 0 {
+							cs = append(cs, e.spanMs)
+							cn = append(cn, float64(e.launchSeq))
+						}
+					}
+				}
+				collect(now - windowMs)
+				if len(cs) < int(a.p.MinSync) { // sparse: widen to the retention window
+					collect(now - retainMs)
+				}
+				if len(cs) >= int(a.p.MinSync) {
+					r.GSpan = spanRatio(b.spanMs, b.spanN, cs, cn)
+					if c := spanCoverage(b); c > 0 {
+						r.GUnit = 1 + c*(r.GSpan-1)
+					}
+					r.GPrimary = r.GSpan
+					if eventSynced(a.log.since(s.Label, now-retainMs, now)) {
+						if g := stepPeriod(a.log.gaps(s.Label, now-retainMs, now)); g > 0 {
+							if bg := stepPeriod(b.gapMs); bg > 0 {
+								r.GStep = g / bg
+								r.GPrimary = r.GStep
+							}
+						}
+					}
+					if bm := mean(b.spanMs); bm > 0 {
+						r.GSpanMean = mean(cs) / bm
+					}
+				}
+			}
+		}
+
+		// --- Status confirmation by the service-span slowdown ---
+		// S says the GPU waits got longer; GSpan says whether the pod's own service time
+		// did. A pod whose workload just changed (batch switch) can show S ≫ 1 for a few
+		// seconds while its spans are unchanged; requiring GSpan ≥ spanGate removes those
+		// solo false alarms at a small cost in detection rate.
+		// The persistence timer is untouched — only the verdict is withheld.
+		if r.Status == "degraded" && r.GPrimary > 0 && r.GPrimary < spanGate {
+			r.Status = "normal"
 		}
 
 		// --- Decomposition: responsibility fraction × excess = absolute contribution ---
-		// The excess comes from the **dilution model** — it is the paper's primary
-		// estimator, and the gap ratio (GSyncRate) underestimates when windows are short,
-		// so carrying it into the distribution makes the contribution sum disagree with the
-		// actual slowdown (measured: excess 1.10 but only 0.36 distributed).
+		// The excess comes from the **dilution model**: the gap ratio (GSyncRate)
+		// underestimates when windows are short, so carrying it into the distribution makes
+		// the contribution sum disagree with the actual slowdown (measured: excess 1.10 but
+		// only 0.36 distributed).
 		if r.GSyncRate > 1 || r.GDilution > 1 {
 			excess := r.GDilution - 1
 			if excess <= 0 {
@@ -626,14 +781,34 @@ func (p *pipeline) emitAssess(tsS string, rs []assessment) {
 		}
 		row("status", r.Status)
 		row("confidence", r.Confidence)
+		if r.BaselineReset != "" {
+			row("baseline_reset", r.BaselineReset)
+		}
 		if r.BaselineMs > 0 {
 			row("baseline_ms", f(r.BaselineMs))
+		}
+		// ablation shadows (logging only): filtered / no-straddle-filter / launch-only
+		for k, v := range r.Shadow {
+			if v > 0 {
+				row(shadowNames[k], f(v))
+			}
 		}
 		if r.SignalS > 0 { // do not emit 0.0000 on signal-starved ticks
 			row("signal_ratio", f(r.SignalS))
 		}
 		if r.GDilution > 0 {
 			row("slowdown_dilution", f(r.GDilution))
+		}
+		if r.GSpan > 0 {
+			row("slowdown_span", f(r.GSpan))
+			row("slowdown_span_mean", f(r.GSpanMean))
+			if r.GUnit > 0 {
+				row("slowdown_unit", f(r.GUnit))
+			}
+			if r.GStep > 0 {
+				row("slowdown_step", f(r.GStep))
+			}
+			row("slowdown", f(r.GPrimary))
 		}
 		if r.GSyncRate > 0 {
 			row("slowdown_syncrate", f(r.GSyncRate))
@@ -654,6 +829,167 @@ func (p *pipeline) emitAssess(tsS string, rs []assessment) {
 			}
 		}
 	}
+}
+
+// eventSynced: most of the pod's work syncs are cuEventSynchronize — the pattern of an
+// LLM serving engine that synchronises once per decode step. Its unit of service
+// (a token, a request) is the whole step period: the host-side scheduling between
+// steps is on the critical path and does not stretch with GPU contention, so the
+// per-step GPU span over-reads; the mean step period tracks request latency and TPOT.
+// In the evaluated suite only vLLM is event-synchronised; the rule rests on that one
+// engine.
+func eventSynced(evs []syncEvent) bool {
+	var evt, all int
+	for _, e := range evs {
+		if e.launchSeq == 0 {
+			continue
+		}
+		all++
+		if e.kind == "evt" {
+			evt++
+		}
+	}
+	return all >= 20 && 2*evt > all
+}
+
+// stepPeriod is the mean sync gap, gaps longer than stepGapCut × the median dropped (idle
+// between requests is not part of a step). Under MPS, contended decode steps can spread
+// past twice the median, so a 2× cut would drop them with the idle; 4× keeps them.
+const stepGapCut = 4.0
+
+func stepPeriod(gaps []float64) float64 {
+	if len(gaps) < 10 {
+		return 0
+	}
+	lim := stepGapCut * median(gaps)
+	var sum float64
+	n := 0
+	for _, g := range gaps {
+		if g > 0 && g <= lim {
+			sum += g
+			n++
+		}
+	}
+	if n == 0 {
+		return 0
+	}
+	return sum / float64(n)
+}
+
+// spanClass bins a sync by the work it covered (launches since the previous sync) in
+// half-octaves, so syncs of the same kind (one training step, one decode step, the tiny
+// sync after an optimizer step) are compared with each other.
+func spanClass(n float64) int {
+	if n <= 0 {
+		return -1
+	}
+	return int(math.Round(2 * math.Log2(n)))
+}
+
+// spanRatio is the service slowdown: for each work class present in both the quiet
+// samples and the current window (≥ spanClassMin syncs each), the ratio of median spans,
+// weighted by the class's share of quiet service time (count × median span). A plain
+// median over all syncs fails when an iteration holds syncs of different sizes (bert's
+// large step sync and tiny optimizer sync). Falls back to the plain median ratio when no
+// class qualifies.
+const spanClassMin = 5
+
+// spanGate: minimum service-span slowdown for a "degraded" verdict.
+const spanGate = 1.05
+
+func spanRatio(baseSpan, baseN, curSpan, curN []float64) float64 {
+	bs, cs := map[int][]float64{}, map[int][]float64{}
+	for i, v := range baseSpan {
+		bs[spanClass(baseN[i])] = append(bs[spanClass(baseN[i])], v)
+	}
+	for i, v := range curSpan {
+		cs[spanClass(curN[i])] = append(cs[spanClass(curN[i])], v)
+	}
+	var num, den float64
+	for c, v := range bs {
+		cv := cs[c]
+		if len(v) < spanClassMin || len(cv) < spanClassMin {
+			continue
+		}
+		mb := median(v)
+		if mb <= 0 {
+			continue
+		}
+		w := float64(len(v)) * mb
+		num += w * median(cv) / mb
+		den += w
+	}
+	if den > 0 {
+		return num / den
+	}
+	if mb := median(baseSpan); mb > 0 {
+		return median(curSpan) / mb
+	}
+	return 0
+}
+
+// spanCoverage is the share of a pod's active time inside GPU service spans: mean
+// quiet span ÷ mean quiet sync gap, gaps clipped at wfClipGap × median so long idle
+// (data stalls, think time between requests) does not count. For applications whose unit
+// of work also contains host-side steps between GPU segments (an LLM server's
+// tokenisation and per-step scheduling) the unit slowdown is diluted by it.
+func spanCoverage(b *baseRec) float64 {
+	if len(b.spanMs) < readySamples || len(b.gapMs) == 0 {
+		return 0
+	}
+	lim := wfClipGap * median(b.gapMs)
+	var sum float64
+	for _, g := range b.gapMs {
+		sum += math.Min(g, lim)
+	}
+	if sum <= 0 {
+		return 0
+	}
+	return clip01(mean(b.spanMs) / (sum / float64(len(b.gapMs))))
+}
+
+// wfClipGap bounds each sync gap at this multiple of the median gap when wf's active
+// time is summed (see wfActive).
+const wfClipGap = 2.0
+
+// wfActive is the contention-free wait fraction over the pod's *active* time: the mean
+// per-sync wait divided by the mean sync gap, each gap clipped at wfClipGap × the median
+// gap, both over the same sliding quiet-window samples as the baseline.
+//
+// The paper's wf is iteration-active time (per-iteration wait ÷ iteration time), not
+// wall-clock wait per second. Wall-clock time counts idle stretches (throttled inference,
+// data stalls, a vLLM server's minutes of model loading and graph capture) as if they
+// were iterations, so wf comes out low for throttled pods and can be anything for a pod
+// whose stored per-second samples straddle a startup. The clip multiple was chosen on
+// the tuning workloads only.
+// Without gap samples it falls back to the wall-clock form.
+func wfActive(b *baseRec) float64 {
+	// Preferred: the collector's service spans — Σwait/Σspan over quiet syncs.
+	if len(b.spanMs) >= readySamples {
+		var w, sp float64
+		for i := range b.spanMs {
+			w += b.spanW[i]
+			sp += b.spanMs[i]
+		}
+		if sp > 0 {
+			return clip01(w / sp)
+		}
+	}
+	if len(b.gapMs) == 0 || len(b.waitMs) == 0 {
+		return clip01(mean(b.waitMsPS) / 1000)
+	}
+	lim := wfClipGap * median(b.gapMs)
+	var sum float64
+	for _, g := range b.gapMs {
+		if g > lim {
+			g = lim
+		}
+		sum += g
+	}
+	if sum <= 0 {
+		return clip01(mean(b.waitMsPS) / 1000)
+	}
+	return clip01(mean(b.waitMs) / (sum / float64(len(b.gapMs))))
 }
 
 // median returns the median of the samples (0 for an empty slice).
@@ -694,6 +1030,68 @@ func median(v []float64) float64 {
 	return (c[n/2-1] + c[n/2]) / 2
 }
 
+// shadowLaunchOnly feeds the launch-only ablation shadow: the tick counts as quiet
+// when every neighbour is below the launch and wait-rate thresholds (paused neighbours
+// count as quiet), without the in-flight and event-interval occupancy checks. The same
+// straddle and loop gates as the real harvest apply. Logging only.
+func (a *assessor) shadowLaunchOnly(sigs []fingerprint.PodSignal, i int, r *baseRec, sec float64, now int64) {
+	p := sigs[i]
+	q := p.GPU >= 0 && now >= a.thawUntil
+	for j, o := range sigs {
+		if !q {
+			break
+		}
+		if i == j || o.GPU != p.GPU {
+			continue
+		}
+		if o.LaunchPS >= quietLaunchPS || (!a.probing[o.Label] && o.WaitMsPS >= quietWaitMsPS) {
+			q = false
+		}
+	}
+	if !q {
+		delete(a.loSince, p.Label)
+		return
+	}
+	if _, ok := a.loSince[p.Label]; !ok {
+		a.loSince[p.Label] = now - int64(sec*1000)
+	}
+	if !r.working(uint64(p.LaunchPS*sec), p.SyncCnt) {
+		return
+	}
+	for _, e := range a.log.since(p.Label, now-int64(sec*1000), now) {
+		if e.waitMs <= 0 || e.launchSeq == 0 {
+			continue
+		}
+		if a.probeSince > 0 && e.ms-int64(e.waitMs) < a.probeSince {
+			continue
+		}
+		if ls := a.loSince[p.Label]; ls > 0 && e.ms-int64(e.waitMs) < ls {
+			continue
+		}
+		r.loWait = appendCap(r.loWait, e.waitMs, sampleCap)
+		if e.spanMs > 0 {
+			r.loSpan = appendCap(r.loSpan, e.spanMs, sampleCap)
+		}
+	}
+}
+
+// shadowMeans returns the ablation-shadow baselines (0 where samples are insufficient):
+// per-sync wait and mean span, for the real harvest, without straddle exclusion, and
+// launch-only quiet. Logging only.
+func (a *assessor) shadowMeans(id string) (w, wRaw, wLo, sp, spRaw, spLo float64) {
+	r := a.base[id]
+	if r == nil {
+		return
+	}
+	m := func(v []float64) float64 {
+		if len(v) < readySamples {
+			return 0
+		}
+		return mean(v)
+	}
+	return m(r.waitMs), m(r.rawWait), m(r.loWait), m(r.spanMs), m(r.rawSpan), m(r.loSpan)
+}
+
 // baselineMs returns the mean of the quiet-window samples. 0 (=unknown) if samples are
 // insufficient.
 func (a *assessor) baselineMs(id string) float64 {
@@ -703,6 +1101,10 @@ func (a *assessor) baselineMs(id string) float64 {
 	}
 	return mean(r.waitMs)
 }
+
+// shadowNames are the CSV row names of assessment.Shadow.
+var shadowNames = [6]string{"abl_wait_ms", "abl_wait_ms_nostraddle", "abl_wait_ms_launchonly",
+	"abl_span_ms", "abl_span_ms_nostraddle", "abl_span_ms_launchonly"}
 
 func sortedContrib(m map[string]float64) []string {
 	ks := make([]string, 0, len(m))

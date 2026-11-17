@@ -9,10 +9,11 @@
 # Usage: ./run-one.sh <ts|mps> [repetition]
 set -uo pipefail
 cd "$(dirname "$0")"
+source ../../lib/node.sh "$@"   # per-node isolation: namespace, agent DS, runner, IP
 
 MODE=${1:?ts|mps}
 REP=${2:-1}
-NS=gsonar-test
+NS=$NS_TEST
 NODE=${GPU_NODE:?set GPU_NODE to the GPU node name}
 NODE_IP=${NODE_IP:?set NODE_IP to the GPU node IP}
 RUNNER=${RUNNER:-gsonar-runner}
@@ -21,6 +22,7 @@ WARM_S=${WARM_S:-60}                 # steady-state warm-up of the 3-pod co-loca
 FREEZE_MS=${FREEZE_MS:-800}
 CYCLES=${CYCLES:-12}
 GAP_MS=${GAP_MS:-8000}
+ROT_EXTRA=${ROT_EXTRA:-}             # extra /probe/rotate query, e.g. "&fixed=1" for pause-duration sweeps
 
 mkdir -p "$OUT"; : > "$OUT/phases.csv"; : > "$OUT/pods.csv"
 mark(){ echo "$(date +%s%3N),$1" >> "$OUT/phases.csv"; echo ">>> $1 ($(date +%H:%M:%S))"; }
@@ -34,7 +36,7 @@ finish(){ cleanup_pods
     kubectl label ns $NS gsonar.io/mps- >/dev/null 2>&1 || true
   fi
   if [ "${KEEP_DS:-0}" != "1" ]; then
-    kubectl delete -f agent-daemonset.yaml --ignore-not-found >/dev/null 2>&1
+    agent_manifest | kubectl delete -f - --ignore-not-found >/dev/null 2>&1
     echo ">>> DaemonSet torn down (set KEEP_DS=1 to keep it)"
   fi; }
 trap finish EXIT
@@ -56,10 +58,10 @@ done
 mark preclean_done
 
 # ---------- DS start ----------
-kubectl apply -f agent-daemonset.yaml >/dev/null
+agent_manifest | kubectl apply -f - >/dev/null
 if [ "${KEEP_DS:-0}" != "1" ] || ! api /status | grep -q unix_ms; then
-  kubectl -n gsonar-system rollout restart ds/gsonar-agent >/dev/null 2>&1
-  kubectl -n gsonar-system rollout status ds/gsonar-agent --timeout=120s >/dev/null || fail "DS start failed"
+  kubectl -n gsonar-system rollout restart ds/$AGENT_DS >/dev/null 2>&1
+  kubectl -n gsonar-system rollout status ds/$AGENT_DS --timeout=120s >/dev/null || fail "DS start failed"
 fi
 for i in $(seq 1 18); do api /status | grep -q unix_ms && break; sleep 5; done
 api /status | grep -q unix_ms || fail "agent API not responding"
@@ -135,7 +137,7 @@ host "grep 'assess,slowdown_dilution' /var/lib/gsonar/pods/*.csv 2>/dev/null | t
 mark rotate_start
 EXPECT_S=$(( 3 * CYCLES * (FREEZE_MS/1000 + 2 + GAP_MS/1000) + 120 ))
 curl -s --max-time $EXPECT_S -X POST \
-  "http://$NODE_IP:8787/probe/rotate?gpu=0&freeze_ms=$FREEZE_MS&cycles=$CYCLES&gap_ms=$GAP_MS" \
+  "http://$NODE_IP:8787/probe/rotate?gpu=0&freeze_ms=$FREEZE_MS&cycles=$CYCLES&gap_ms=$GAP_MS${ROT_EXTRA:-}" \
   > "$OUT/rotation.json" || fail "rotate API call failed"
 grep -q '"relief"' "$OUT/rotation.json" || { cat "$OUT/rotation.json"; fail "no rotation result"; }
 mark rotate_done

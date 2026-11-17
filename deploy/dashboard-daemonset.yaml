@@ -1,0 +1,125 @@
+# gsonar-dashboard — read-only web view of one node's telemetry.
+#
+# It reads what the agent already produces and asks the agent for nothing new:
+#   /var/lib/gsonar/all.csv   (read-only)  the series behind every chart
+#   127.0.0.1:8787/status     (read-only)  pod names, MPS flag, agent liveness
+# Deleting this DaemonSet leaves the measurement path byte-identical, so it can
+# be taken down during an overhead-sensitive experiment without touching the
+# agent. It runs unprivileged, as nobody, with a read-only root filesystem —
+# it is a viewer, not a component of the pipeline.
+#
+# Reachable two ways once applied:
+#   http://<gpu-node-ip>:8788        (hostNetwork, next to the agent's :8787)
+#   http://<any-node-ip>:30788       (NodePort, e.g. from the control plane)
+#
+# Multi-node: whichever instance the browser reaches aggregates the others, so
+# one URL covers the whole cluster and there is no separate "server" to deploy.
+# Peers are discovered from this DaemonSet's own EndpointSlices, which carry the
+# node name next to the address — hence the tiny Role below. Without it the
+# dashboard still works, showing its own node and saying why in the UI.
+#
+# The freeze-probe buttons in the UI proxy to the agent's /probe/* endpoints.
+# Those are real interventions (they freeze a container's cgroup for up to ~1 s
+# per cycle) and only ever fire on an explicit click with a confirmation.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gsonar-dashboard
+  namespace: gsonar-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gsonar-dashboard
+  namespace: gsonar-system
+rules:
+  # Read-only, namespaced, and only the one object kind peer discovery needs.
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gsonar-dashboard
+  namespace: gsonar-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: gsonar-dashboard
+subjects:
+  - kind: ServiceAccount
+    name: gsonar-dashboard
+    namespace: gsonar-system
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: gsonar-dashboard
+  namespace: gsonar-system
+spec:
+  selector:
+    matchLabels: { app: gsonar-dashboard }
+  template:
+    metadata:
+      labels: { app: gsonar-dashboard }
+    spec:
+      serviceAccountName: gsonar-dashboard
+      nodeSelector: { gpu_nvidia: "true" }
+      # hostNetwork so the dashboard can reach the agent's API on loopback and
+      # serve on the node IP — the same no-registry, no-ingress arrangement the
+      # rest of the stack uses.
+      hostNetwork: true
+      containers:
+        - name: dashboard
+          image: ubuntu:24.04
+          command:
+            - /opt/gsonar/gsonar-dashboard
+            - -listen=:8788
+            - -csv=/var/lib/gsonar/all.csv
+            - -agent=http://127.0.0.1:8787
+            - -retain=3600
+            - -peer-namespace=gsonar-system
+            - -peer-service=gsonar-dashboard
+            - -peer-port=8788
+          env:
+            - name: NODE_NAME
+              valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+            # With hostNetwork this is the node IP — the address peers reach us on.
+            - name: POD_IP
+              valueFrom: { fieldRef: { fieldPath: status.podIP } }
+          ports:
+            - { name: http, containerPort: 8788 }
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8788 }
+            initialDelaySeconds: 2
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits:   { cpu: "1",  memory: 512Mi }
+          volumeMounts:
+            - { name: bin, mountPath: /opt/gsonar, readOnly: true }
+            - { name: out, mountPath: /var/lib/gsonar, readOnly: true }
+      volumes:
+        - { name: bin, hostPath: { path: /opt/gsonar } }
+        - { name: out, hostPath: { path: /var/lib/gsonar, type: DirectoryOrCreate } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gsonar-dashboard
+  namespace: gsonar-system
+spec:
+  type: NodePort
+  selector: { app: gsonar-dashboard }
+  ports:
+    - name: http
+      port: 8788
+      targetPort: 8788
+      nodePort: 30788

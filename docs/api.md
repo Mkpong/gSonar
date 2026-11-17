@@ -25,6 +25,7 @@ directed relief matrix with per-candidate harm scores.
 | `freeze_ms` | `800` | Collect window per freeze |
 | `gap_ms` | `0` | Inter-cycle gap; `0` = adaptive (all pods back to 80 % of pre-probe rate, 0.5–2 s) |
 | `adaptive` | `1` | `0` reproduces fixed-interval behavior (use with explicit `gap_ms`) |
+| `fixed` | `0` | `1` makes the collect window exactly `freeze_ms` (no extension to the observers' sync gaps); for pause-duration sweeps |
 | `uid` | *(all)* | Probe only the candidate pod with this UID |
 
 ```bash

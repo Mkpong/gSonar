@@ -57,6 +57,13 @@ def main():
     p.add_argument("--burst", type=int, default=32,
                    help="process N batches back-to-back, then rest in bulk. "
                         "The idle chunk = batch time × N × (1/util−1) must exceed the observation resolution")
+    # Stale-baseline experiment: change the batch size in place after N s
+    # (the command line, and so gSonar's workload identity, stays the same).
+    p.add_argument("--sync-mode", choices=["sync", "poll"], default="sync",
+                   help="poll: wait by spinning on cudaEventQuery instead of a blocking "
+                        "synchronize — a workload with no blocking completion call (boundary case)")
+    p.add_argument("--switch-at-s", type=float, default=0, help="0=off")
+    p.add_argument("--switch-batch", type=int, default=0)
     a = p.parse_args()
 
     dev = torch.device("cuda")
@@ -68,8 +75,10 @@ def main():
     ])
     ds = torchvision.datasets.CIFAR10(root=a.data, train=False,
                                       download=a.download, transform=tf)
-    loader = DataLoader(ds, batch_size=a.batch, shuffle=False,
-                        num_workers=a.workers, pin_memory=True, drop_last=True)
+    def make_loader():
+        return DataLoader(ds, batch_size=a.batch, shuffle=False,
+                          num_workers=a.workers, pin_memory=True, drop_last=True)
+    loader = make_loader()
 
     model = getattr(torchvision.models, a.model)(num_classes=10).to(dev).eval()
     print(f"# infer_real model={a.model} batch={a.batch} size={a.size} "
@@ -80,13 +89,32 @@ def main():
     it = 0
     busy = 0.0          # actual GPU work time of the current burst
     n_in_burst = 0
+    t_start = time.time()
+    switched = False
+
+    def due():
+        return (a.switch_at_s > 0 and a.switch_batch > 0 and not switched
+                and time.time() - t_start >= a.switch_at_s)
     with torch.no_grad():
         while a.iters == 0 or it < a.iters:
+            if due():
+                a.batch = a.switch_batch
+                loader = make_loader()
+                switched = True
+                print(f"# switch batch={a.batch} unix_ms={int(time.time()*1000)}", flush=True)
             for x, _ in loader:
+                if due():
+                    break
                 t0 = time.perf_counter()
                 x = x.to(dev, non_blocking=True)
                 model(x)
-                torch.cuda.synchronize()
+                if a.sync_mode == "poll":
+                    ev = torch.cuda.Event()
+                    ev.record()
+                    while not ev.query():
+                        pass
+                else:
+                    torch.cuda.synchronize()
                 ms = (time.perf_counter() - t0) * 1000
                 print(f"{it},{int(time.time()*1000)},{ms:.2f}", flush=True)
                 it += 1

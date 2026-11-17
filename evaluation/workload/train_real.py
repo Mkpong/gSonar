@@ -68,6 +68,16 @@ def main():
     # h2d = host-to-device copies (mimics input-data transfer — no GPU compute
     # but the bus is busy). Launch-based rules misread both as interference.
     p.add_argument("--idle-mode", choices=["sleep", "h2d"], default="sleep")
+    # Robustness experiments.
+    # Stale baseline: after --switch-at-s seconds the job changes its batch size
+    # in place. The command line — and therefore gSonar's workload identity —
+    # does not change.
+    p.add_argument("--switch-at-s", type=float, default=0, help="0=off")
+    p.add_argument("--switch-batch", type=int, default=0)
+    # Host/GPU overlap (stresses Eq. 1's non-overlap assumption): busy CPU
+    # work of this many ms runs *while* the iteration's kernels are in flight,
+    # before the synchronizing loss.item().
+    p.add_argument("--host-overlap-ms", type=float, default=0)
     a = p.parse_args()
 
     dev = torch.device("cuda")
@@ -87,8 +97,19 @@ def main():
     print("iter,unix_ms,iter_ms,loss,epoch", flush=True)
     it = 0
     ep = 0
+    t_start = time.time()
+    switched = False
     while a.epochs == 0 or ep < a.epochs:
+        if (a.switch_at_s > 0 and not switched and a.switch_batch > 0
+                and time.time() - t_start >= a.switch_at_s):
+            a.batch = a.switch_batch
+            loader = build_loader(a)
+            switched = True
+            print(f"# switch batch={a.batch} unix_ms={int(time.time()*1000)}", flush=True)
         for x, y in loader:            # epoch boundaries and prefetch stalls happen here
+            if (a.switch_at_s > 0 and not switched and a.switch_batch > 0
+                    and time.time() - t_start >= a.switch_at_s):
+                break                  # leave the epoch early to rebuild the loader
             t0 = time.perf_counter()
             x = x.to(dev, non_blocking=True)
             y = y.to(dev, non_blocking=True)
@@ -96,6 +117,11 @@ def main():
             loss = lossf(model(x), y)
             loss.backward()
             opt.step()
+            if a.host_overlap_ms > 0:  # CPU work overlapping in-flight kernels
+                end = time.perf_counter() + a.host_overlap_ms / 1000.0
+                acc = 0
+                while time.perf_counter() < end:
+                    acc += 1
             if a.sync_mode == "explicit":
                 torch.cuda.synchronize()
             lv = loss.item()           # implicit sync (common practice)

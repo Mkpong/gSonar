@@ -18,6 +18,7 @@
 #   <name>-verify.txt capture verification (nsys: qdstrm size growth / ingero: log tail)
 set -uo pipefail
 cd "$(dirname "$0")"
+source ../../lib/node.sh "$@"   # per-node isolation: namespace, agent DS, runner, IP
 
 WL=${1:?vittrain|r50infer}
 COND=${2:?base|nsys|ingero|scope}
@@ -25,7 +26,7 @@ NAME=${3:-so-$WL-$COND-$(date +%m%d%H%M)}
 RUNNER=${RUNNER:-gsonar-runner}
 NODE_IP=${NODE_IP:?set NODE_IP to the GPU node IP}
 WARM_S=${WARM_S:-20}
-NS=default; [ "$COND" = scope ] && NS=gsonar-test
+NS=$NS_PLAIN; [ "$COND" = scope ] && NS=$NS_TEST
 MEAS_S=${MEAS_S:-180}
 mkdir -p results
 
@@ -37,7 +38,7 @@ cleanup(){
         kill \$(cat /tmp/so-ingero.pid 2>/dev/null) 2>/dev/null; \
         rm -f /tmp/so-samp.pid /tmp/so-ingero.pid; true" >/dev/null 2>&1
   if [ "$COND" = scope ] && [ "${KEEP_DS:-0}" != "1" ]; then
-    kubectl delete -f agent-daemonset.yaml --ignore-not-found >/dev/null 2>&1
+    agent_manifest | kubectl delete -f - --ignore-not-found >/dev/null 2>&1
   fi
 }
 trap cleanup EXIT
@@ -55,16 +56,16 @@ if [ "$COND" = scope ]; then
   kubectl create ns $NS 2>/dev/null || true
   kubectl label ns $NS gsonar.io/instrument=enabled --overwrite >/dev/null
   kubectl -n $NS delete pod --all --force --grace-period=0 --wait=true >/dev/null 2>&1
-  kubectl apply -f agent-daemonset.yaml >/dev/null
-  kubectl -n gsonar-system rollout restart ds/gsonar-agent >/dev/null 2>&1
-  kubectl -n gsonar-system rollout status ds/gsonar-agent --timeout=120s >/dev/null || fail "DS failed to start"
+  agent_manifest | kubectl apply -f - >/dev/null
+  kubectl -n gsonar-system rollout restart ds/$AGENT_DS >/dev/null 2>&1
+  kubectl -n gsonar-system rollout status ds/$AGENT_DS --timeout=120s >/dev/null || fail "DS failed to start"
   for i in $(seq 1 18); do
     curl -s --max-time 5 "http://$NODE_IP:8787/status" | grep -q unix_ms && break; sleep 5
   done
   curl -s --max-time 5 "http://$NODE_IP:8787/status" | grep -q unix_ms || fail "agent API not responding"
 else
   # Fairness: remove any resident agent for non-scope conditions
-  kubectl delete -f agent-daemonset.yaml --ignore-not-found >/dev/null 2>&1
+  agent_manifest | kubectl delete -f - --ignore-not-found >/dev/null 2>&1
 fi
 
 # Wait for GPU idle (leftover processes from a previous run pollute the baseline)
@@ -78,7 +79,7 @@ Y=$COND; { [ "$COND" = ingero ] || [ "$COND" = scope ]; } && Y=base
 # scope: the webhook injects the host /dev/shm, so drop the template's
 # emptyDir shm (avoids a duplicate mountPath)
 SHM_FILTER=cat; [ "$COND" = scope ] && SHM_FILTER="grep -v shm,"
-$SHM_FILTER "pod-$WL-$Y.yaml" | kubectl apply -n $NS -f - >/dev/null
+$SHM_FILTER "pod-$WL-$Y.yaml" | pin_node | kubectl apply -n $NS -f - >/dev/null
 dl=$(( $(date +%s) + 900 ))
 until [ -n "$(kubectl -n $NS logs so-victim 2>/dev/null | grep -m1 '^0,' || true)" ]; do
   [ "$(date +%s)" -gt "$dl" ] && { kubectl -n $NS logs so-victim 2>/dev/null | tail -15; fail "workload startup"; }
@@ -101,8 +102,8 @@ if [ "$COND" = scope ]; then
   [ "$(kubectl -n $NS get pod so-victim -o jsonpath='{.metadata.annotations.gsonar\.io/injected}')" = gsonar ] || \
     fail "instrumentation not injected — check webhook/label"
   # Tool accounting targets = DS agent (Go) + collector (C child)
-  for p in $(host "pgrep -f '[c]udascope-v3-agent'" | tr -d '\r'); do echo "tool:$p" >> "results/$NAME.pids"; done
-  for p in $(host "pgrep -f '[c]udascope-v3 -lib'" | tr -d '\r'); do echo "tool:$p" >> "results/$NAME.pids"; done
+  for p in $(host "pgrep -f '[g]sonar-agent|[c]udascope-v3-agent'" | tr -d '\r'); do echo "tool:$p" >> "results/$NAME.pids"; done
+  for p in $(host "pgrep -f '[g]sonar -lib|[c]udascope-v3 -lib'" | tr -d '\r'); do echo "tool:$p" >> "results/$NAME.pids"; done
   # bpftime shared-memory size (counterpart of kernel memlock — userspace maps)
   host "du -b /dev/shm/bpftime* 2>/dev/null | awk '{s+=\$1} END{print s+0}'" | tr -d '\r' > "results/$NAME.memlock"
 fi

@@ -24,7 +24,7 @@ for r in $(seq 1 "$REPS"); do
     note "RUN  $name"
     if KEEP_DS=1 MODE=$MODE ./run-one.sh "$k" "$r" >> "$LOG" 2>&1; then note "OK   $name"
     else note "FAIL $name"
-      kubectl -n gsonar-test delete pod --all --force --grace-period=0 --wait=false >/dev/null 2>&1
+      kubectl -n "${NS_TEST:-gsonar-test-${GPU_NODE#gsonar-gpu-}}" delete pod --all --force --grace-period=0 --wait=false >/dev/null 2>&1
       sleep 10
     fi
   done

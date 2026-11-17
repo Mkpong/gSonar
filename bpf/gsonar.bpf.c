@@ -63,6 +63,12 @@ struct sync_evt {
 	// size, it feeds destination prediction (how harmful to neighbors on another
 	// node). With the padding below the record size stays 64B.
 	__u64 threads_seq;
+	// Service span: completion time minus the first launch/copy submitted since the
+	// previous sync (0 if none). Unlike the gap between syncs, it excludes the time the
+	// pod spent off the GPU path between iterations (data loading, throttling sleeps),
+	// which makes wall-clock and sync-gap wf estimates far too small for data-bound
+	// inference. Takes one of the two former padding words.
+	__u64 span_ns;
 	// The padding makes the record (8B header + 56B payload = 64B) divide the ring
 	// size (1<<20) exactly. The bpftime consumer hangs permanently in the special
 	// case where a record straddles the ring boundary -- measured in both runs:
@@ -70,7 +76,7 @@ struct sync_evt {
 	// point where, at a triple of the boundary, the whole payload wraps) and
 	// everything after was dropped. At 64B no record can straddle the boundary,
 	// avoiding it structurally.
-	__u64 _pad[2];
+	__u64 _pad[1];
 };
 struct { __uint(type, BPF_MAP_TYPE_RINGBUF);
 	__uint(max_entries, 1 << 20); } sync_events SEC(".maps");
@@ -83,7 +89,10 @@ struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1);
 // (delta = work between syncs). Both values live in one struct so a single pair of
 // map operations updates them together -- launch fires 20,000 times per second, so
 // not adding map operations matters.
-struct launch_acc { __u64 count; __u64 threads; };
+// first_ns: when the pod's first submission (launch or copy) after its previous sync
+// happened -- 0 while none yet. The sync then carries span = completion − first_ns, the
+// *service span* of the work it waited for (see sync_evt.span_ns).
+struct launch_acc { __u64 count; __u64 threads; __u64 first_ns; };
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 1024);
 	__type(key, __u32); __type(value, struct launch_acc); } launch_total SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 1024);
@@ -164,9 +173,11 @@ static __always_inline void acc_launch(__u32 pid, __u64 t)
 	if (v) {
 		__sync_fetch_and_add(&v->count, 1);
 		__sync_fetch_and_add(&v->threads, t);
+		if (!v->first_ns)
+			v->first_ns = bpf_ktime_get_ns();
 		return;
 	}
-	struct launch_acc init = { .count = 1, .threads = t };
+	struct launch_acc init = { .count = 1, .threads = t, .first_ns = bpf_ktime_get_ns() };
 	bpf_map_update_elem(&launch_total, &pid, &init, BPF_ANY);
 }
 
@@ -230,6 +241,16 @@ int p_memcpy(struct pt_regs *ctx)
 	__u32 id = (__u32)bpf_get_attach_cookie(ctx);
 	count_api(id);
 	add_bytes(id, (__u64)PT_REGS_PARM3(ctx));
+	// an input copy opens the service span as a launch does (it is inside the request)
+	__u32 pid = cur_pid();
+	struct launch_acc *v = bpf_map_lookup_elem(&launch_total, &pid);
+	if (v) {
+		if (!v->first_ns)
+			v->first_ns = bpf_ktime_get_ns();
+	} else {
+		struct launch_acc init = { .first_ns = bpf_ktime_get_ns() };
+		bpf_map_update_elem(&launch_total, &pid, &init, BPF_ANY);
+	}
 	return 0;
 }
 
@@ -254,7 +275,8 @@ static __always_inline void emit_sync(__u32 pid, __u32 probe_id, __u64 wait_ns)
 		if (dp) __sync_fetch_and_add(dp, 1);
 		return;
 	}
-	e->ts_ns = bpf_ktime_get_ns();
+	__u64 now = bpf_ktime_get_ns();
+	e->ts_ns = now;
 	e->wait_ns = wait_ns;
 	e->pid = pid;
 	e->probe_id = probe_id;
@@ -262,6 +284,9 @@ static __always_inline void emit_sync(__u32 pid, __u32 probe_id, __u64 wait_ns)
 	struct launch_acc cur = {}, prev = {};
 	struct launch_acc *tp = bpf_map_lookup_elem(&launch_total, &pid);
 	if (tp) cur = *tp;
+	e->span_ns = (cur.first_ns && cur.first_ns < now) ? now - cur.first_ns : 0;
+	e->_pad[0] = 0;
+	if (tp) tp->first_ns = 0;   // the next submission opens the next span
 	struct launch_acc *pp = bpf_map_lookup_elem(&launch_at_sync, &pid);
 	if (pp) prev = *pp;
 	e->launch_seq = cur.count - prev.count;

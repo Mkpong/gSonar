@@ -624,3 +624,70 @@ func TestProbingNeighborCountsAsQuiet(t *testing.T) {
 		t.Error("even with the probe mark, continued launches must prevent a window")
 	}
 }
+
+// wfActive: idle stretches (a gap far above the median) count only up to
+// wfClipGap × median, so wf reflects active time, not wall-clock time.
+func TestWfActiveClipsIdleGaps(t *testing.T) {
+	b := &baseRec{gapMs: []float64{10, 10, 10, 1000}, waitMs: []float64{2, 2, 2, 2}}
+	// median gap 10 → cap 20 → mean clipped gap (10+10+10+20)/4 = 12.5 → wf = 2/12.5
+	if got, want := wfActive(b), 0.16; got < want-1e-9 || got > want+1e-9 {
+		t.Fatalf("wfActive = %v, want %v", got, want)
+	}
+	// no gap samples → wall-clock fallback
+	b = &baseRec{waitMsPS: []float64{250, 250}}
+	if got := wfActive(b); got != 0.25 {
+		t.Fatalf("fallback wfActive = %v, want 0.25", got)
+	}
+}
+
+// With service spans, wf is Σwait/Σspan over the quiet samples, independent of the
+// idle time between units of work (which the sync-gap form counted as active).
+func TestWfActivePrefersServiceSpan(t *testing.T) {
+	b := &baseRec{gapMs: []float64{9, 9, 9}, waitMs: []float64{0.1, 0.1, 0.1}}
+	for i := 0; i < readySamples; i++ {
+		b.spanMs = append(b.spanMs, 2.0)
+		b.spanW = append(b.spanW, 0.1)
+	}
+	if got := wfActive(b); got < 0.0499 || got > 0.0501 {
+		t.Fatalf("wfActive with spans = %v, want 0.05", got)
+	}
+}
+
+func TestSetSpanAttachesToMatchingEvent(t *testing.T) {
+	l := newEventLog(10000)
+	l.add("p", syncEvent{ms: 100, waitMs: 1, launchSeq: 3})
+	l.add("p", syncEvent{ms: 105, waitMs: 1, launchSeq: 3})
+	l.setSpan("p", 100, 2.5, 0.25)
+	l.setSpan("p", 105, 3.5, 0)
+	es := l.since("p", 0, 200)
+	if es[0].spanMs != 2.5 || es[1].spanMs != 3.5 {
+		t.Fatalf("spans = %v %v", es[0].spanMs, es[1].spanMs)
+	}
+}
+
+// An iteration with a large step sync and a tiny optimizer sync. Only the step
+// stretches 2×; the class-weighted ratio follows the service time ((2000·2+20·1)/2020 ≈ 1.990), where a plain
+// median over all syncs would sit on whichever class is the median.
+func TestSpanRatioWeightsWorkClasses(t *testing.T) {
+	var bs, bn, cs, cn []float64
+	for i := 0; i < 20; i++ {
+		bs, bn = append(bs, 100, 1), append(bn, 600, 2)
+		cs, cn = append(cs, 200, 1), append(cn, 600, 2)
+	}
+	if got := spanRatio(bs, bn, cs, cn); got < 1.989 || got > 1.991 {
+		t.Fatalf("spanRatio = %v, want ≈1.990", got)
+	}
+}
+
+// With sub-ms completion fractions, gaps are exact rather than whole milliseconds.
+func TestGapsUseSubMillisecondTimes(t *testing.T) {
+	l := newEventLog(10000)
+	l.add("p", syncEvent{ms: 100, launchSeq: 3})
+	l.add("p", syncEvent{ms: 102, launchSeq: 3})
+	l.setSpan("p", 100, 1, 0.9)
+	l.setSpan("p", 102, 1, 0.4)
+	g := l.gaps("p", 0, 200)
+	if len(g) != 1 || g[0] < 1.499 || g[0] > 1.501 {
+		t.Fatalf("gaps = %v, want [1.5]", g)
+	}
+}

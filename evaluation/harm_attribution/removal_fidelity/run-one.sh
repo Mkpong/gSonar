@@ -13,12 +13,13 @@
 #   c5: vittrain bertft vllm            (the number = which slot of that combination to remove)
 set -uo pipefail
 cd "$(dirname "$0")"
+source ../../lib/node.sh "$@"   # per-node isolation: namespace, agent DS, runner, IP
 
 CFG=${1:?c1..c5}
 MODE=${2:?ts|mps}
 CAND=${3:?1|2|3}
 REP=${4:-1}
-NS=gsonar-test
+NS=$NS_TEST
 NODE=${GPU_NODE:?set GPU_NODE to the GPU node name}
 NODE_IP=${NODE_IP:?set NODE_IP to the GPU node IP}
 RUNNER=${RUNNER:-gsonar-runner}
@@ -51,7 +52,7 @@ finish(){ cleanup_pods
     kubectl label ns $NS gsonar.io/mps- >/dev/null 2>&1 || true
   fi
   if [ "${KEEP_DS:-0}" != "1" ]; then
-    kubectl delete -f agent-daemonset.yaml --ignore-not-found >/dev/null 2>&1
+    agent_manifest | kubectl delete -f - --ignore-not-found >/dev/null 2>&1
     echo ">>> DaemonSet torn down"
   fi; }
 trap finish EXIT
@@ -73,9 +74,9 @@ for i in $(seq 1 24); do
 done
 mark preclean_done
 
-kubectl apply -f agent-daemonset.yaml >/dev/null
-kubectl -n gsonar-system rollout restart ds/gsonar-agent >/dev/null 2>&1
-kubectl -n gsonar-system rollout status ds/gsonar-agent --timeout=120s >/dev/null || fail "DS start failed"
+agent_manifest | kubectl apply -f - >/dev/null
+kubectl -n gsonar-system rollout restart ds/$AGENT_DS >/dev/null 2>&1
+kubectl -n gsonar-system rollout status ds/$AGENT_DS --timeout=120s >/dev/null || fail "DS start failed"
 for i in $(seq 1 18); do api /status | grep -q unix_ms && break; sleep 5; done
 api /status | grep -q unix_ms || fail "API not responding"
 if [ "$MODE" = mps ]; then
@@ -199,7 +200,11 @@ sleep 5
 # ---------- (4) actually delete the candidate → settle → H^remove measurement window ----------
 applog fd-$CAND_W > "$OUT/$CAND_W-app-prerm.csv"
 mark remove
-kubectl -n $NS delete pod fd-$CAND_W --force --grace-period=0 --wait=true >/dev/null 2>&1
+if [ -n "${REMOVE_GRACE:-}" ]; then   # diagnostic: graceful removal, SIGTERM + grace period
+  kubectl -n $NS delete pod fd-$CAND_W --grace-period=$REMOVE_GRACE --wait=true >/dev/null 2>&1
+else
+  kubectl -n $NS delete pod fd-$CAND_W --force --grace-period=0 --wait=true >/dev/null 2>&1
+fi
 sleep $SETTLE_S
 mark rmeas_start
 sleep $RMEAS_S

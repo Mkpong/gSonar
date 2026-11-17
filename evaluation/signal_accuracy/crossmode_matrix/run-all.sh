@@ -33,7 +33,7 @@ for MODE in $MODES; do
         note "OK   $name"
       else
         note "FAIL $name"
-        kubectl -n gsonar-test delete pod --all --force --grace-period=0 --wait=false >/dev/null 2>&1
+        kubectl -n "${NS_TEST:-gsonar-test-${GPU_NODE#gsonar-gpu-}}" delete pod --all --force --grace-period=0 --wait=false >/dev/null 2>&1
         sleep 10
       fi
     done

@@ -27,7 +27,16 @@ type syncEvent struct {
 	waitMs    float64 // this wait
 	launchSeq uint64  // this pod's launch count since the previous sync (0 means a checkpoint sync)
 	kind      string  // str | ctx | evt
+	// service span (ms): completion − first launch/copy since the previous sync, from the
+	// collector's sspan line; 0 when unknown (older collector, or no submission).
+	spanMs float64
+	// sub-millisecond part of the completion time (ms fraction), from the same line; with
+	// it, gaps between syncs are exact instead of 1 ms-quantised. 0 when unknown.
+	fracMs float64
 }
+
+// at is the completion time with sub-millisecond precision when known.
+func (e syncEvent) at() float64 { return float64(e.ms) + e.fracMs }
 
 // eventLog keeps recent events per pod in time order.
 // Events older than retainMs are dropped — baseline samples are held separately by the
@@ -84,6 +93,19 @@ func (l *eventLog) since(pod string, from, to int64) []syncEvent {
 		out = append(out, es[i])
 	}
 	return out
+}
+
+// setSpan attaches a service span to the newest event of pod completing at ms that has
+// none yet (the collector prints the span line right after its event).
+func (l *eventLog) setSpan(pod string, ms int64, spanMs, fracMs float64) {
+	es := l.ev[pod]
+	for i := len(es) - 1; i >= 0 && es[i].ms >= ms; i-- {
+		if es[i].ms == ms && es[i].spanMs == 0 {
+			es[i].spanMs = spanMs
+			es[i].fracMs = fracMs
+			return
+		}
+	}
 }
 
 // waiting reports whether pod was inside a sync at time t.
@@ -144,16 +166,16 @@ func (l *eventLog) busyMs(pod string, from, to int64) float64 {
 // With one sync per iteration, gap = iteration time, so the gap ratio is the slowdown
 // ratio. launchSeq==0 (checkpoint) is skipped — it is not the training loop's rhythm.
 func (l *eventLog) gaps(pod string, from, to int64) []float64 {
-	var prev int64
+	var prev float64
 	var out []float64
 	for _, e := range l.since(pod, from, to) {
 		if e.launchSeq == 0 {
 			continue
 		}
 		if prev > 0 {
-			out = append(out, float64(e.ms-prev))
+			out = append(out, e.at()-prev)
 		}
-		prev = e.ms
+		prev = e.at()
 	}
 	return out
 }

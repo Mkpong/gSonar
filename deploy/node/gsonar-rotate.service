@@ -1,0 +1,6 @@
+[Unit]
+Description=Bound gSonar telemetry on disk
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gsonar-rotate

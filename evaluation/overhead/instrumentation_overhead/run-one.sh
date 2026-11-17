@@ -13,8 +13,9 @@
 #   (per-condition capture evidence)
 set -uo pipefail
 cd "$(dirname "$0")"
+source ../../lib/node.sh "$@"   # per-node isolation: namespace, agent DS, runner, IP
 
-WL=${1:?r50train|r18train|vittrain|bertft|r50infer|vitinfer}
+WL=${1:?r50train|r18train|vittrain|bertft|r50infer|r18infer|vitinfer}
 COND=${2:?base|nsys|hami|ingero|scope}
 NAME=${3:-io-$WL-$COND-$(date +%m%d%H%M)}
 RUNNER=${RUNNER:-gsonar-runner}
@@ -22,7 +23,7 @@ NODE_IP=${NODE_IP:?set NODE_IP to the GPU node IP}
 RUN_S=${RUN_S:-665}
 # Only the scope condition uses the instrumented namespace (webhook
 # auto-injection) — everything else runs in default (no injection)
-NS=default; [ "$COND" = scope ] && NS=gsonar-test
+NS=$NS_PLAIN; [ "$COND" = scope ] && NS=$NS_TEST
 mkdir -p results
 
 host(){ kubectl exec $RUNNER -- chroot /host sh -c "$1"; }
@@ -31,7 +32,7 @@ cleanup(){
   kubectl -n $NS delete pod io-victim --ignore-not-found --force --grace-period=0 --wait=false >/dev/null 2>&1
   host "kill \$(cat /tmp/io-ingero.pid 2>/dev/null) 2>/dev/null; rm -f /tmp/io-ingero.pid; true" >/dev/null 2>&1
   if [ "$COND" = scope ] && [ "${KEEP_DS:-0}" != "1" ]; then
-    kubectl delete -f agent-daemonset.yaml --ignore-not-found >/dev/null 2>&1
+    agent_manifest | kubectl delete -f - --ignore-not-found >/dev/null 2>&1
   fi
 }
 trap cleanup EXIT
@@ -43,6 +44,7 @@ case $WL in
   vittrain) SC=train_real.py; AR="--model vit_b_16 --batch 32 --size 224 --workers 4 --download --ckpt /ckpt/o.pt --save-every 100000"; PP="" ;;
   bertft)   SC=bert_real.py;  AR="--batch 16 --seq 128 --ckpt /ckpt/o.pt --save-every 100000"; PP="transformers" ;;
   r50infer) SC=infer_real.py; AR="--model resnet50 --batch 8 --size 224 --workers 2 --download --target-util 1.0"; PP="" ;;
+  r18infer) SC=infer_real.py; AR="--model resnet18 --batch 8 --size 224 --workers 2 --download --target-util 1.0"; PP="" ;;
   vitinfer) SC=infer_real.py; AR="--model vit_b_16 --batch 8 --size 224 --workers 2 --download --target-util 1.0"; PP="" ;;
   *) fail "unsupported workload: $WL" ;;
 esac
@@ -62,9 +64,9 @@ if [ "$COND" = scope ]; then
   kubectl create ns $NS 2>/dev/null || true
   kubectl label ns $NS gsonar.io/instrument=enabled --overwrite >/dev/null
   kubectl -n $NS delete pod --all --force --grace-period=0 --wait=true >/dev/null 2>&1
-  kubectl apply -f agent-daemonset.yaml >/dev/null
-  kubectl -n gsonar-system rollout restart ds/gsonar-agent >/dev/null 2>&1
-  kubectl -n gsonar-system rollout status ds/gsonar-agent --timeout=120s >/dev/null || fail "DS failed to start"
+  agent_manifest | kubectl apply -f - >/dev/null
+  kubectl -n gsonar-system rollout restart ds/$AGENT_DS >/dev/null 2>&1
+  kubectl -n gsonar-system rollout status ds/$AGENT_DS --timeout=120s >/dev/null || fail "DS failed to start"
   for i in $(seq 1 18); do
     curl -s --max-time 5 "http://$NODE_IP:8787/status" | grep -q unix_ms && break; sleep 5
   done
@@ -72,7 +74,7 @@ if [ "$COND" = scope ]; then
 else
   # Fairness: non-gSonar conditions must run without a resident agent
   # (prevents node resource/shm contamination)
-  kubectl delete -f agent-daemonset.yaml --ignore-not-found >/dev/null 2>&1
+  agent_manifest | kubectl delete -f - --ignore-not-found >/dev/null 2>&1
 fi
 
 # Wait for GPU idle
@@ -87,7 +89,7 @@ Y=$COND; { [ "$COND" = ingero ] || [ "$COND" = scope ]; } && Y=base
 # emptyDir shm (avoids a duplicate mountPath)
 SHM_FILTER=cat; [ "$COND" = scope ] && SHM_FILTER="grep -v shm,"
 sed -e "s|__SCRIPT__|$SC|g" -e "s|__ARGS__|$AR|g" -e "s|__PIP__|$PP|g" "pod-$Y.yaml" \
-  | $SHM_FILTER | kubectl apply -n $NS -f - >/dev/null
+  | $SHM_FILTER | pin_node | kubectl apply -n $NS -f - >/dev/null
 dl=$(( $(date +%s) + 900 ))
 until [ -n "$(kubectl -n $NS logs io-victim 2>/dev/null | grep -m1 '^0,' || true)" ]; do
   [ "$(date +%s)" -gt "$dl" ] && { kubectl -n $NS logs io-victim 2>/dev/null | tail -15; fail "workload startup"; }

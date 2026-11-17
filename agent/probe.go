@@ -26,6 +26,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -37,7 +38,7 @@ import (
 // (100ms in production / 1s legacy), so the engine converts counts using the observed
 // tick interval.
 const (
-	probePreMs   = 2000 // r^C window
+	probePreMs   = 5000 // r^C window (taken once per rotation, refRates)
 	probeDrainMs = 200  // guard to drain residual kernels after freeze (min 1 tick)
 	// Floor / default cap of the baseline measurement window. The window ends on **maturity**
 	// (samples ≥ 10 ∧ wf ticks satisfied), not on time — we thaw on the very tick maturity is
@@ -82,7 +83,12 @@ type podTick struct {
 	MPS        bool
 	Status     string
 	SyncGapMs  float64 // median of recent sync intervals — used to size the adaptive drain
+	SyncMs     []int64 // completion times of this tick's work syncs (launchSeq>0), for sync-interval relief
 }
+
+// histCap is the tick history length; it must exceed probePreMs/tick so refRates can
+// skip the probing ticks of a preceding probe and still fill its window.
+const histCap = 128
 
 type tickSnap struct {
 	ms      int64
@@ -119,8 +125,8 @@ func (e *probeEngine) observe(ms int64, pods []podTick) {
 	}
 	e.hist = append(e.hist, tickSnap{ms: ms, pods: m,
 		probing: len(e.frozen) > 0 || len(e.probing) > 0})
-	if len(e.hist) > 64 {
-		e.hist = e.hist[len(e.hist)-64:]
+	if len(e.hist) > histCap {
+		e.hist = e.hist[len(e.hist)-histCap:]
 	}
 	e.mu.Unlock()
 	select {
@@ -180,6 +186,27 @@ func (e *probeEngine) lastTicks(n int) []tickSnap {
 	return out
 }
 
+// activeUIDs returns the pods that launched work in any tick of the last windowMs.
+func (e *probeEngine) activeUIDs(windowMs int64) map[string]bool {
+	h := e.lastTicks(histCap)
+	out := map[string]bool{}
+	if len(h) == 0 {
+		return out
+	}
+	from := h[len(h)-1].ms - windowMs
+	for _, t := range h {
+		if t.ms < from {
+			continue
+		}
+		for uid, p := range t.pods {
+			if p.LaunchPS > 0 {
+				out[uid] = true
+			}
+		}
+	}
+	return out
+}
+
 // tickMs estimates the recent tick interval (ms) — auto-adapts to the collector interval.
 func (e *probeEngine) tickMs() int64 {
 	h := e.lastTicks(8)
@@ -230,6 +257,114 @@ func (e *probeEngine) drainMsFor(frozen []string) int64 {
 		d = probeDrainCapMs
 	}
 	return d
+}
+
+// collectMsFor sizes the relief measurement window for one freeze. Relief is a
+// launch *rate*, and launches arrive in per-iteration bursts, so a window that
+// holds only one or two of an observer's iterations measures where the
+// iteration boundaries fell rather than how fast the observer runs: with a fixed
+// 800 ms window, a vit-train observer at 325 ms/iteration showed relief of either
+// sign from cycle to cycle while the application itself sped up. The window is
+// therefore stretched to collectIters iterations of the slowest observer, never
+// below the requested window and never above probeMeasureCapMs.
+const collectIters = 4
+
+func (e *probeEngine) collectMsFor(frozen string, observers []string, base int64) int64 {
+	s := e.lastTicks(1)
+	if len(s) == 0 {
+		return base
+	}
+	m := 0.0
+	for _, u := range observers {
+		if u == frozen {
+			continue
+		}
+		if g := s[0].pods[u].SyncGapMs; g > m {
+			m = g
+		}
+	}
+	d := int64(collectIters * m)
+	if d < base {
+		d = base
+	}
+	if d > probeMeasureCapMs {
+		d = probeMeasureCapMs
+	}
+	return d
+}
+
+// refSyncRates is each pod's work-sync rate (syncs/s) over the same non-probing ticks as
+// refRates: complete intervals between consecutive syncs, counted only inside runs of
+// adjacent non-probing ticks so no interval spans a probe.
+func (e *probeEngine) refSyncRates(uids []string, tick int64) map[string]float64 {
+	need := ticksFor(probePreMs, tick)
+	hist := e.lastTicks(histCap)
+	n := map[string]int{}
+	span := map[string]float64{}
+	last := map[string]int64{}
+	used := 0
+	for k := len(hist) - 1; k >= 0 && used < need; k-- {
+		if hist[k].probing {
+			last = map[string]int64{} // a probe breaks the run
+			continue
+		}
+		used++
+		for _, i := range uids {
+			ts := hist[k].pods[i].SyncMs
+			for x := len(ts) - 1; x >= 0; x-- { // walking backwards in time
+				if l, ok := last[i]; ok && l > ts[x] {
+					n[i]++
+					span[i] += float64(l - ts[x])
+				}
+				last[i] = ts[x]
+			}
+		}
+	}
+	out := map[string]float64{}
+	for _, i := range uids {
+		if n[i] >= 2 && span[i] > 0 {
+			out[i] = float64(n[i]) / (span[i] / 1000)
+		}
+	}
+	return out
+}
+
+// relSyncMin: below this many complete sync intervals in a freeze window, an observer's
+// relief is taken from its sync interval rate instead of its launch rate. A slow
+// observer (vit-train, ~4 intervals per window) submits its launches in one burst per
+// iteration, so the launch count in a ~1–2 s window depends on where the bursts fell and
+// on the iteration that straddled the freeze start; complete intervals between syncs
+// measure its progress rate directly. Against actual removal this hybrid is closer than
+// either rate alone, mainly for slow observers, and the result is flat for thresholds
+// between 10 and 40.
+const relSyncMin = 20
+
+// refRates averages each pod's launch rate over the most recent non-probing ticks, up to
+// probePreMs of them. Pods with zero rate are left out (no relief is computed for them).
+func (e *probeEngine) refRates(uids []string, tick int64) map[string]float64 {
+	need := ticksFor(probePreMs, tick)
+	hist := e.lastTicks(histCap)
+	sum := map[string]float64{}
+	n := 0
+	for k := len(hist) - 1; k >= 0 && n < need; k-- {
+		if hist[k].probing {
+			continue
+		}
+		for _, i := range uids {
+			sum[i] += hist[k].pods[i].LaunchPS
+		}
+		n++
+	}
+	out := map[string]float64{}
+	if n == 0 {
+		return out
+	}
+	for _, i := range uids {
+		if sum[i] > 0 {
+			out[i] = sum[i] / float64(n)
+		}
+	}
+	return out
 }
 
 // ---------- cgroup manipulation ----------
@@ -293,9 +428,13 @@ type rotateResult struct {
 	CyclesValid map[string]int                `json:"cycles_valid"`
 	// Per-cycle H — for verification (raw data exposed so inter-cycle variance can be
 	// computed externally)
-	CycleH   map[string][]map[string]float64 `json:"cycle_h"`
-	GapMs    int64                           `json:"gap_ms"`
-	Warnings []string                        `json:"warnings"`
+	CycleH map[string][]map[string]float64 `json:"cycle_h"`
+	// cycles in which an observer's relief came from its sync intervals, per observer
+	SyncRelief map[string]int `json:"sync_relief,omitempty"`
+	GapMs      int64          `json:"gap_ms"`
+	Warnings   []string       `json:"warnings"`
+	// relief measurement window actually used per candidate (collectMsFor)
+	CollectMs map[string]int64 `json:"collect_ms,omitempty"`
 	// j that finished early → cycle index at completion (0-based). Absent means it ran to the cap.
 	CompletedAt map[string]int `json:"completed_at,omitempty"`
 }
@@ -314,7 +453,7 @@ type rotatePod struct {
 // bound). Experiment reproductions that need fixed cycles call with adaptive=false.
 // If onlyUID is given, only that pod becomes a freeze target (all pods are observed as victims).
 func (e *probeEngine) rotate(gpu int, freezeMs int64, cycles int, gapMs int64,
-	adaptive bool, onlyUID string) (*rotateResult, error) {
+	adaptive bool, onlyUID string, fixedCollect bool) (*rotateResult, error) {
 	e.mu.Lock()
 	if e.rotating {
 		e.mu.Unlock()
@@ -408,6 +547,14 @@ func (e *probeEngine) rotate(gpu int, freezeMs int64, cycles int, gapMs int64,
 		}
 		return true
 	}
+	// r^C is measured once, over the non-probing ticks just before the rotation, and shared
+	// by every cycle. A per-cycle window right before each freeze would straddle the tail
+	// of the previous freeze: an observer with long iterations is still finishing the
+	// iteration the previous freeze sped up, its rate is inflated, and its relief under the
+	// next freeze is understated. A rotation lasts tens of seconds, so drift of r^C within
+	// it is small next to that bias.
+	ref := e.refRates(uids, tick)
+	refSync := e.refSyncRates(uids, tick)
 	for c := 0; c < cycles; c++ {
 		allDone := true
 		for _, j := range targets {
@@ -418,31 +565,22 @@ func (e *probeEngine) rotate(gpu int, freezeMs int64, cycles int, gapMs int64,
 				continue // satisfied — excluded from freezing starting this cycle
 			}
 			allDone = false
-			// r^C: the preceding pre window — ticks that were probing (the rise interval of
-			// the previous freeze) must be excluded. Mixing them in inflates r^C and
-			// underestimates H (measured in tests).
-			pre := map[string]float64{}
-			preN := 0
-			preTicks := ticksFor(probePreMs, tick)
-			hist := e.lastTicks(preTicks * 4)
-			for k := len(hist) - 1; k >= 0 && preN < preTicks; k-- {
-				if hist[k].probing {
-					continue
-				}
-				for _, i := range uids {
-					pre[i] += hist[k].pods[i].LaunchPS
-				}
-				preN++
-			}
-			if preN == 0 {
+			// r^C: the co-location reference taken once before the first freeze (see refRates).
+			pre := ref
+			if len(pre) == 0 {
 				res.Warnings = append(res.Warnings, fmt.Sprintf("%s c%d: no pre window", j, c))
 				continue
 			}
-			for i := range pre {
-				pre[i] /= float64(preN)
-			}
 
-			ok, ch := e.oneFreeze(j, fz[j], uids, pre, ticksFor(freezeMs, tick), tick, res)
+			cms := e.collectMsFor(j, uids, freezeMs)
+			if fixedCollect { // pause-duration sweeps: the window is exactly freeze_ms
+				cms = freezeMs
+			}
+			if res.CollectMs == nil {
+				res.CollectMs = map[string]int64{}
+			}
+			res.CollectMs[j] = cms
+			ok, ch := e.oneFreeze(j, fz[j], uids, pre, refSync, ticksFor(cms, tick), tick, res)
 			if ok {
 				res.CyclesValid[j]++
 				res.CycleH[j] = append(res.CycleH[j], ch)
@@ -498,7 +636,7 @@ func (e *probeEngine) rotate(gpu int, freezeMs int64, cycles int, gapMs int64,
 // oneFreeze runs one cycle for pod j and, if the cycle is valid, returns this cycle's
 // per-observer H (mean over collect ticks).
 func (e *probeEngine) oneFreeze(j, fzPath string, uids []string,
-	pre map[string]float64, freezeTicks int, tick int64,
+	pre, refSync map[string]float64, freezeTicks int, tick int64,
 	res *rotateResult) (bool, map[string]float64) {
 	warn := func(f string, a ...any) {
 		res.Warnings = append(res.Warnings, fmt.Sprintf(f, a...))
@@ -529,6 +667,7 @@ func (e *probeEngine) oneFreeze(j, fzPath string, uids []string,
 	e.setProbing(j, true)
 	valid := true
 	acc := map[string]*acc2{}
+	syncT := map[string][]int64{} // observers' sync completions inside the collect window
 	for t := 0; t < freezeTicks; t++ {
 		if err := e.waitTick(); err != nil {
 			warn("%s: %v", j, err)
@@ -548,6 +687,14 @@ func (e *probeEngine) oneFreeze(j, fzPath string, uids []string,
 		// The first collect tick is not fed into relief either — it is the interval where the
 		// victim straddled over from the contended state, so the rise is under-represented
 		// (boundary handling symmetric to freeze-rest's probeSince straddle exclusion).
+		// Sync completions are kept from the first collect tick on: only complete
+		// intervals between two in-window syncs are used, so the iteration that straddled
+		// the freeze start never enters (its end merely opens the first interval).
+		for _, i := range uids {
+			if i != j {
+				syncT[i] = append(syncT[i], s.pods[i].SyncMs...)
+			}
+		}
 		if t == 0 && freezeTicks > 1 {
 			continue
 		}
@@ -589,6 +736,20 @@ func (e *probeEngine) oneFreeze(j, fzPath string, uids []string,
 			ch[i] = a.sum / float64(a.n)
 		}
 	}
+	// Slow observers: relief from complete sync intervals in the window (see relSyncMin).
+	for i, ts := range syncT {
+		if refSync[i] <= 0 || len(ts) < 3 || len(ts)-1 >= relSyncMin {
+			continue
+		}
+		sort.Slice(ts, func(a, b int) bool { return ts[a] < ts[b] })
+		if d := ts[len(ts)-1] - ts[0]; d > 0 {
+			ch[i] = (float64(len(ts)-1)/(float64(d)/1000))/refSync[i] - 1
+			if res.SyncRelief == nil {
+				res.SyncRelief = map[string]int{}
+			}
+			res.SyncRelief[i]++
+		}
+	}
 	return valid && recovered, ch
 }
 
@@ -607,7 +768,7 @@ func addAcc(a *acc2, v float64) *acc2 {
 }
 
 // buildPodTicks merges this tick's assessments and signals into a probe engine snapshot.
-func buildPodTicks(rs []assessment, sigs []fingerprint.PodSignal, pods []*podAgg) []podTick {
+func buildPodTicks(rs []assessment, sigs []fingerprint.PodSignal, pods []*podAgg, syncMs map[string][]int64) []podTick {
 	sig := map[string]fingerprint.PodSignal{}
 	for _, s := range sigs {
 		sig[s.Label] = s
@@ -623,7 +784,7 @@ func buildPodTicks(rs []assessment, sigs []fingerprint.PodSignal, pods []*podAgg
 		out = append(out, podTick{UID: r.Label, Name: name[r.Label], GPU: r.GPU,
 			Identity: r.Identity, LaunchPS: sig[r.Label].LaunchPS,
 			BaselineMs: r.BaselineMs, WfMature: r.WfMature, MPS: mps[r.Label],
-			Status: r.Status, SyncGapMs: r.SyncGapMs})
+			Status: r.Status, SyncGapMs: r.SyncGapMs, SyncMs: syncMs[r.Label]})
 	}
 	return out
 }
@@ -696,6 +857,7 @@ func (e *probeEngine) baselineProbe(gpu int, freezeMs int64, maxRounds int,
 		return nil, fmt.Errorf("no telemetry")
 	}
 	var uids, needy []string
+	active := e.activeUIDs(autoActiveMs)
 	for uid, p := range snap[0].pods {
 		if p.GPU != gpu {
 			continue
@@ -704,7 +866,9 @@ func (e *probeEngine) baselineProbe(gpu int, freezeMs int64, maxRounds int,
 		if onlyUID != "" && uid != onlyUID {
 			continue
 		}
-		if !(p.BaselineMs > 0 && p.WfMature) {
+		// An idle pod can never mature (no syncs to harvest), so without an explicit target it
+		// is skipped rather than freezing its neighbours for maxRounds in vain.
+		if !(p.BaselineMs > 0 && p.WfMature) && (onlyUID != "" || active[uid]) {
 			needy = append(needy, uid)
 		}
 	}

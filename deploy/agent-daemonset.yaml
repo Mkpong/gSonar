@@ -59,7 +59,10 @@ spec:
                 -out /var/lib/gsonar/all.csv \
                 -out-dir /var/lib/gsonar/pods \
                 -api :8787 \
-                -print-status
+                -print-status \
+                -baseline-dir /var/lib/gsonar/baselines \
+                -auto-baseline \
+                -probe-log /var/lib/gsonar/probes.jsonl
           securityContext: { privileged: true }
           resources:
             requests: { cpu: 100m, memory: 128Mi }

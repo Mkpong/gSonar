@@ -17,6 +17,8 @@ document covers only the **prerequisites common to all kits**.
 | `signal_accuracy/{sync_time_series,discriminability,crossmode_matrix}/` | signal accuracy |
 | `slowdown_estimate/{baseline_accuracy,dilution_model,estimator_table}/` | slowdown estimation |
 | `harm_attribution/relief_matrix/` | freeze-one harm attribution |
+| `overhead/vllm_overhead/` | vLLM request-time overhead (base vs instrumented) |
+| `extended/` | additional kits (phases, availability, arrivals, probe endurance, scaling, sham, straddle), the multi-node campaign queues and runner, and the analysis, table and figure scripts — see [extended/README.md](extended/README.md) |
 
 The original figure PDFs are in `../paper/figure/` (for comparing the expected
 shape during verification runs).

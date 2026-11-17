@@ -222,6 +222,7 @@ func syncKind(name string) string {
 
 type pipeline struct {
 	mu          sync.Mutex // tick (collector-driven) and coverage (timer-driven) share w
+	asrMu       sync.Mutex // assessor state: tick loop vs. shutdown baseline save
 	res         resolverIface
 	w           rowWriter
 	fpStore     *fingerprint.Store // nil disables fingerprint collection
@@ -336,6 +337,8 @@ func signals(pods []*podAgg, sec float64) []fingerprint.PodSignal {
 			LaunchPS:  float64(a.launch) / sec,
 			MemcpyBPS: float64(a.memcpyB) / sec,
 			FootB:     a.footB,
+			Launches:  a.launch,
+			Threads:   a.threads,
 		}
 		if a.syncCnt > 0 {
 			s.AvgWaitMs = float64(a.waitNs) / float64(a.syncCnt) / 1e6
@@ -445,14 +448,21 @@ func (p *pipeline) tick(ms int64, buckets map[int]*pidBucket, nowSec int64) {
 		if p.probeEng != nil && p.probeFile == "" {
 			p.asr.setProbing(p.probeEng.probingUIDs(), ms)
 		}
+		p.asrMu.Lock()
 		p.asr.observe(ms, sigs, sec, pods)
 		// Timestamps are in ms — the event windows are ms-based. (Passing seconds would
 		// skew the windows by 1000x, making them always empty.)
 		rs := p.asr.assess(ms, sigs, sec, pods)
+		p.asr.maybeSave()
+		var syncMs map[string][]int64
+		if p.probeEng != nil {
+			syncMs = p.asr.syncTimes(ms, int64(sec*1000))
+		}
+		p.asrMu.Unlock()
 		p.emitAssess(tsS, rs)
 		p.printStatus(ms, tsS, rs, sigs, sec, pods)
 		if p.probeEng != nil {
-			p.probeEng.observe(ms, buildPodTicks(rs, sigs, pods))
+			p.probeEng.observe(ms, buildPodTicks(rs, sigs, pods, syncMs))
 		}
 	}
 	if p.ctl != nil {
@@ -517,6 +527,29 @@ func (p *pipeline) emitSyncEvent(ms int64, f []string) {
 	p.mu.Unlock()
 }
 
+// emitSpan attaches the collector's service span (count column, ns) to the matching
+// sync event and records it next to the event in the CSV.
+func (p *pipeline) emitSpan(ms int64, f []string) {
+	pid, err := strconv.Atoi(strings.TrimPrefix(f[1], "pid:"))
+	if err != nil {
+		return
+	}
+	pi := p.res.resolve(pid)
+	label := pi.PodUID
+	if label == "" {
+		label = "pid:" + strconv.Itoa(pid)
+	}
+	ns, _ := strconv.ParseUint(f[4], 10, 64)
+	rem, _ := strconv.ParseUint(f[5], 10, 64) // sub-ms completion time, ns; 0 from older collectors
+	if p.asr != nil && ns > 0 {
+		p.asr.log.setSpan(label, ms, float64(ns)/1e6, float64(rem)/1e6)
+	}
+	p.mu.Lock()
+	p.w.Write([]string{strconv.FormatInt(ms, 10), label,
+		strconv.Itoa(pi.GPU), pi.Identity, "sspan", f[3], f[4], f[5]})
+	p.mu.Unlock()
+}
+
 // ---- input loop ----
 
 func run(in *bufio.Scanner, p *pipeline, now func() int64) {
@@ -548,6 +581,10 @@ func run(in *bufio.Scanner, p *pipeline, now func() int64) {
 		// would fragment at the event arrival rate.)
 		if f[2] == "sevt" {
 			p.emitSyncEvent(ms, f)
+			continue
+		}
+		if f[2] == "sspan" { // service span of the sevt just above
+			p.emitSpan(ms, f)
 			continue
 		}
 		if f[2] == "edrop" {
@@ -647,8 +684,14 @@ func main() {
 		probeFile = flag.String("probe-file", "", "active-probe state file. One pod UID per line — "+
 			"that pod is treated as one we froze, so its in-flight residuals are ignored. "+
 			"A missing or empty file means no probe. Re-read every tick (a few bytes, negligible cost)")
-		dilA = flag.Float64("dilution-a", 0.0, "dilution coefficient intercept (ĝ=clip(a+b·wf))")
-		dilB = flag.Float64("dilution-b", 1.0, "dilution coefficient slope")
+		dilA         = flag.Float64("dilution-a", 0.0, "dilution coefficient intercept (ĝ=clip(a+b·wf))")
+		dilB         = flag.Float64("dilution-b", 1.0, "dilution coefficient slope")
+		autoBase     = flag.Bool("auto-baseline", false, "run freeze-rest automatically for active, co-located pods that never got a baseline (needs -api)")
+		autoWait     = flag.Duration("auto-baseline-wait", 120*time.Second, "natural harvesting gets this long before freeze-rest is used")
+		autoCooldown = flag.Duration("auto-baseline-cooldown", 10*time.Minute, "minimum gap between automatic freeze-rest runs on one GPU")
+		probeLog     = flag.String("probe-log", "", "append one JSON line per automatic freeze-rest attempt to this file")
+		baseDir      = flag.String("baseline-dir", "", "persist baselines here (one JSON per workload identity) so an "+
+			"agent restart keeps them; empty = memory only. Evaluation kits leave this off on purpose.")
 	)
 	flag.Parse()
 	if *control && *fpDir == "" {
@@ -726,7 +769,11 @@ func main() {
 
 	var w *csv.Writer
 	if *out != "" {
-		f, err := os.Create(*out)
+		// O_APPEND so an external copy-truncate rotation works: after the
+		// file is truncated, the next write lands at the new end instead of
+		// at the old offset (which would leave a sparse file of NUL bytes).
+		// O_TRUNC keeps the existing start-of-run semantics of os.Create.
+		f, err := os.OpenFile(*out, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|os.O_APPEND, 0o644)
 		if err != nil {
 			log.Fatalf("output file failed: %v", err)
 		}
@@ -781,6 +828,10 @@ func main() {
 		// Assessment always runs regardless of fingerprint-dir — the baseline is the
 		// assessor's own (quiet-window median); the v2 store is only for persistence.
 		p.asr = newAssessor(*dilA, *dilB)
+		if *baseDir != "" {
+			p.asr.persistDir = *baseDir
+			log.Printf("baseline persistence: %s (%d restored)", *baseDir, p.asr.loadBaselines())
+		}
 		p.probeFile = *probeFile
 		log.Printf("assessment output enabled (dilution a=%.2f b=%.2f)", *dilA, *dilB)
 	}
@@ -793,6 +844,11 @@ func main() {
 			log.Fatalf("-api requires -assess=true (the probe uses assessment telemetry)")
 		}
 		p.probeEng = newProbeEngine(*cgRoot)
+		if *autoBase {
+			ab := newAutoBaseline(p.probeEng, *autoWait, *autoCooldown, *probeLog)
+			go ab.run()
+			log.Printf("auto freeze-rest on: wait %s, cooldown %s, log %q", *autoWait, *autoCooldown, *probeLog)
+		}
 		p.bReset = &baselineReset{}
 		startAPI(*apiAddr, p.probeEng, p.bReset, *procRoot)
 	}
@@ -807,6 +863,13 @@ func main() {
 		<-sig
 		if p.fpStore != nil {
 			p.fpStore.Persist()
+		}
+		if p.asr != nil && p.asr.persistDir != "" {
+			p.asrMu.Lock()
+			if err := p.asr.saveBaselines(); err != nil {
+				log.Printf("baseline persist on exit: %v", err)
+			}
+			p.asrMu.Unlock()
 		}
 		if split != nil {
 			split.Close()

@@ -12,10 +12,11 @@
 # Usage: ./run-one.sh <r50train|vittrain|vitinfer|vllm> [rep]   (argument = neighbor)
 set -uo pipefail
 cd "$(dirname "$0")"
+source ../../lib/node.sh "$@"   # per-node isolation: namespace, agent DS, runner, IP
 
 NB=${1:?neighbor: r50train|vittrain|vitinfer|vllm}
 REP=${2:-1}
-NS=gsonar-test
+NS=$NS_TEST
 NODE=${GPU_NODE:?set GPU_NODE to the GPU node name}
 NODE_IP=${NODE_IP:?set NODE_IP to the GPU node IP}
 RUNNER=${RUNNER:-gsonar-runner}
@@ -30,7 +31,7 @@ api(){ curl -s --max-time 15 "http://$NODE_IP:8787$1"; }
 cleanup_pods(){ kubectl -n $NS delete pod --all --force --grace-period=0 --wait=true >/dev/null 2>&1; }
 finish(){ cleanup_pods
   if [ "${KEEP_DS:-0}" != "1" ]; then
-    kubectl delete -f agent-daemonset.yaml --ignore-not-found >/dev/null 2>&1
+    agent_manifest | kubectl delete -f - --ignore-not-found >/dev/null 2>&1
     echo ">>> DaemonSet removed (set KEEP_DS=1 to keep it)"
   fi; }
 trap finish EXIT
@@ -51,10 +52,10 @@ for i in $(seq 1 24); do
   [ "$(echo "$n" | head -1)" -le 1 ] && break; sleep 5
 done
 mark preclean_done
-kubectl apply -f agent-daemonset.yaml >/dev/null
+agent_manifest | kubectl apply -f - >/dev/null
 if [ "${KEEP_DS:-0}" != "1" ] || ! api /status | grep -q unix_ms; then
-  kubectl -n gsonar-system rollout restart ds/gsonar-agent >/dev/null 2>&1
-  kubectl -n gsonar-system rollout status ds/gsonar-agent --timeout=120s >/dev/null || fail "DaemonSet startup"
+  kubectl -n gsonar-system rollout restart ds/$AGENT_DS >/dev/null 2>&1
+  kubectl -n gsonar-system rollout status ds/$AGENT_DS --timeout=120s >/dev/null || fail "DaemonSet startup"
 fi
 for i in $(seq 1 18); do api /status | grep -q unix_ms && break; sleep 5; done
 api /status | grep -q unix_ms || fail "agent API not responding"

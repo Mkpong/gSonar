@@ -32,6 +32,11 @@ type PodSignal struct {
 	LaunchPS  float64
 	MemcpyBPS float64
 	FootB     uint64
+	// Work signature inputs for stale-baseline detection: kernel launches and
+	// Σ gridDim·blockDim submitted this bucket. Per sync, both are invariant
+	// to contention (a slowed iteration still submits the same kernels).
+	Launches uint64
+	Threads  uint64
 }
 
 // FP is the stored fingerprint. Updated via EWMA (alpha=0.2).

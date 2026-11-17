@@ -94,7 +94,7 @@ func TestRotateEndToEnd(t *testing.T) {
 	defer func() { stop.Store(true); <-done }()
 
 	time.Sleep(30 * time.Millisecond) // fill the pre window
-	res, err := e.rotate(0, 2000, 2, 0, true, "")
+	res, err := e.rotate(0, 2000, 2, 0, true, "", false)
 	if err != nil {
 		t.Fatalf("rotate: %v (warnings=%v)", err, res)
 	}
@@ -164,7 +164,7 @@ func TestRotateFreezeFailure(t *testing.T) {
 	defer func() { stop.Store(true); <-done }()
 
 	time.Sleep(30 * time.Millisecond)
-	res, err := e.rotate(0, 1000, 1, 0, true, "")
+	res, err := e.rotate(0, 1000, 1, 0, true, "", false)
 	if err != nil {
 		t.Fatalf("rotate: %v", err)
 	}
@@ -316,7 +316,7 @@ func TestRotateOnlyUID(t *testing.T) {
 	defer func() { stop.Store(true); <-done }()
 
 	time.Sleep(30 * time.Millisecond)
-	res, err := e.rotate(0, 1000, 2, 0, true, "pod-bb")
+	res, err := e.rotate(0, 1000, 2, 0, true, "pod-bb", false)
 	if err != nil {
 		t.Fatalf("rotate: %v", err)
 	}
@@ -329,7 +329,7 @@ func TestRotateOnlyUID(t *testing.T) {
 	if len(res.Relief["pod-bb"]) != 2 {
 		t.Fatalf("bb relief has %d observers, want 2", len(res.Relief["pod-bb"]))
 	}
-	if _, err := e.rotate(0, 1000, 1, 0, true, "no-such"); err == nil {
+	if _, err := e.rotate(0, 1000, 1, 0, true, "no-such", false); err == nil {
 		t.Fatal("succeeded for a nonexistent uid")
 	}
 }
@@ -374,7 +374,7 @@ func TestRotateAdaptiveEarlyStop(t *testing.T) {
 	defer func() { stop.Store(true); <-done }()
 
 	time.Sleep(30 * time.Millisecond)
-	res, err := e.rotate(0, 1000, 10, 0, true, "")
+	res, err := e.rotate(0, 1000, 10, 0, true, "", false)
 	if err != nil {
 		t.Fatalf("rotate: %v", err)
 	}
@@ -405,5 +405,32 @@ func TestBaselineProbeOnlyUID(t *testing.T) {
 	}
 	if _, err := e.baselineProbe(0, 800, 5, "no-such"); err == nil {
 		t.Fatal("succeeded for a nonexistent uid")
+	}
+}
+
+// The reference sync rate counts only complete intervals inside runs of
+// non-probing ticks — an interval across a probing tick is not counted.
+func TestRefSyncRatesSkipsProbingGaps(t *testing.T) {
+	e := newProbeEngine("")
+	ms := int64(1000)
+	add := func(probing bool, syncs ...int64) {
+		e.mu.Lock()
+		e.hist = append(e.hist, tickSnap{ms: ms, probing: probing,
+			pods: map[string]podTick{"a": {UID: "a", SyncMs: syncs}}})
+		e.mu.Unlock()
+		ms += 100
+	}
+	// 4 syncs 100 ms apart, a probing tick, then 3 more 100 ms apart → 5 intervals of 100 ms
+	add(false, 1000)
+	add(false, 1100)
+	add(false, 1200)
+	add(false, 1300)
+	add(true, 1350)
+	add(false, 1500)
+	add(false, 1600)
+	add(false, 1700)
+	r := e.refSyncRates([]string{"a"}, 100)
+	if got := r["a"]; got < 9.99 || got > 10.01 {
+		t.Fatalf("refSyncRates = %v, want 10/s", got)
 	}
 }

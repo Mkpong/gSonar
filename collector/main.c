@@ -134,7 +134,8 @@ struct sync_evt {
 	uint32_t probe_id;
 	uint64_t launch_seq;
 	uint64_t threads_seq;  // total thread count since the previous sync
-	uint64_t _pad[2];  // 64B alignment -- see the comment on the bpf side (ring boundary avoidance)
+	uint64_t span_ns;      // service span: completion − first submission since the previous sync
+	uint64_t _pad[1];  // 64B alignment -- see the comment on the bpf side (ring boundary avoidance)
 };
 
 static FILE *g_evt_f;          // per-event sync CSV (separate from the aggregate CSV)
@@ -158,10 +159,18 @@ static int on_sync_evt(void *ctx, void *data, size_t len)
 	if (len < sizeof(struct sync_evt) || !g_evt_f) return 0;
 	const struct sync_evt *e = data;
 	int64_t ms = (int64_t)(e->ts_ns / 1000000) + g_ktime_off_ms;
-	if (g_evt_stdout)
+	if (g_evt_stdout) {
 		fprintf(g_evt_f, "%" PRId64 ",pid:%u,sevt,%s,%" PRIu64 ",%" PRIu64 "\n",
 		        ms, e->pid, probe_name(e->probe_id), e->launch_seq, e->wait_ns);
-	else
+		// The span rides on its own 6-field line right after the event (kind=sspan,
+		// count column = span_ns), so readers that know only sevt keep parsing.
+		// Last column: the sub-millisecond part of the completion time (ns), so readers
+		// can recover gaps between syncs finer than the 1 ms CSV clock.
+		if (e->span_ns)
+			fprintf(g_evt_f, "%" PRId64 ",pid:%u,sspan,%s,%" PRIu64 ",%" PRIu64 "\n",
+			        ms, e->pid, probe_name(e->probe_id), e->span_ns,
+			        (uint64_t)(e->ts_ns % 1000000));
+	} else
 		fprintf(g_evt_f, "%" PRId64 ",%u,%s,%" PRIu64 ",%" PRIu64 "\n",
 		        ms, e->pid, probe_name(e->probe_id), e->wait_ns, e->launch_seq);
 	g_evt_n++;
