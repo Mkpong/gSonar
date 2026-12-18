@@ -108,7 +108,30 @@ write, and only on an explicit click. See
 
 ## Paper
 
-gSonar is described in *"gSonar: Quantifying and Attributing GPU Interference
-under Time-Slicing and MPS"* (under submission). The `evaluation/` directory
-contains the reproduction kits for the paper's figures and tables — start
-with [evaluation/REPRODUCING.md](evaluation/REPRODUCING.md).
+gSonar is described in the following paper, published in *IEEE Access*:
+
+> J. Lee and J. Nam, "gSonar: Quantifying and Attributing GPU Interference
+> Under Time-Slicing and MPS," *IEEE Access*, 2026,
+> doi: [10.1109/ACCESS.2026.3758904](https://doi.org/10.1109/ACCESS.2026.3758904).
+
+```bibtex
+@article{lee2026gsonar,
+  author  = {Lee, Jaeyoung and Nam, Jaehyun},
+  title   = {{gSonar}: Quantifying and Attributing {GPU} Interference Under Time-Slicing and {MPS}},
+  journal = {IEEE Access},
+  year    = {2026},
+  doi     = {10.1109/ACCESS.2026.3758904}
+}
+```
+
+The `evaluation/` directory contains the reproduction kits for the paper's
+figures and tables — start with
+[evaluation/REPRODUCING.md](evaluation/REPRODUCING.md).
+
+## License
+
+Copyright 2026 The gSonar Authors.
+
+gSonar is licensed under the [Apache License 2.0](LICENSE), except the eBPF
+program in [`bpf/`](bpf/), which is licensed under the
+[GNU General Public License v2.0](bpf/LICENSE.GPL-2.0).

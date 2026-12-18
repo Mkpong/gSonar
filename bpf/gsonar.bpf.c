@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0
+// Copyright 2026 The gSonar Authors
+//
 // gSonar BPF -- aggregation logic running on bpftime (userspace eBPF).
 //
 // Differences from v2 (kernel uprobes):
